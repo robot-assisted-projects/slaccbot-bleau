@@ -10,7 +10,7 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | Twitter or X link | The corresponding xnotme.com URL. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
 
-Each listener reply includes “react with x to delete this reply”. Anyone can react with ❌ (`:x:`). The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
+Each listener reply includes “react with ❌ to delete this reply”. Anyone can react with that `:x:` emoji. The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
 
 Any workspace member can mention **@Slaccbot Bleau** in **#slaccbot-bleau-modifications** with a request such as “Add another publisher to the archive listener”. Use a real Slack mention. The bot acknowledges in the thread and posts the resulting draft PR link in the same channel. **Do not send secrets.** Pi sends the request and selected repository files to DeepSeek. Proposed code is public. DMs are reserved for future use and currently do nothing.
 

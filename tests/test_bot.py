@@ -120,6 +120,10 @@ class BotTest(unittest.TestCase):
             fetch.assert_called_with("https://" + link)
         self.client.files_upload_v2.assert_not_called()
 
+    def test_delete_hint_uses_real_emoji(self):
+        self.assertIn("❌", HINT)
+        self.assertNotIn("react with x", HINT)
+
     def test_only_owned_replies_deleted(self):
         self.state.save("C", "reply")
         item = {"type": "message", "channel": "C", "ts": "reply"}
