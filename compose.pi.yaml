@@ -1,0 +1,44 @@
+# Optional overlay. The Pi service gets only the model credential.
+services:
+  bot:
+    depends_on: [pi]
+    networks: [proposals]
+    environment:
+      DRAFTS: "1"
+    secrets: [github]
+  pi:
+    build: {context: ., target: pi}
+    depends_on: [model-proxy]
+    networks: [proposals]
+    secrets: [model_key]
+    environment:
+      PI_MODEL: ${PI_MODEL:-gpt-5-mini}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cpus: 1.0
+    pids_limit: 64
+    mem_limit: 768m
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    logging:
+      options: {max-size: "5m", max-file: "2"}
+  model-proxy:
+    extends:
+      file: compose.yaml
+      service: proxy
+    environment:
+      ONLY_HOST: api.openai.com
+    networks: !override [proposals, model-egress]
+
+networks:
+  model-egress:
+  proposals:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+secrets:
+  github: {file: ./secrets/github}
+  model_key: {file: ./secrets/model_key}

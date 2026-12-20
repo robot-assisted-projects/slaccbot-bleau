@@ -1,0 +1,19 @@
+# Slack channel and member IDs, independently configurable per listener.
+[archive]
+channels = []
+users = []
+# Match these publishers and their subdomains. Do not submit URLs for archiving.
+publishers = [
+  "nytimes.com", "washingtonpost.com", "wsj.com", "ft.com", "bloomberg.com",
+  "economist.com", "newyorker.com", "theatlantic.com", "wired.com",
+  "businessinsider.com", "medium.com", "substack.com", "latimes.com",
+  "thetimes.com", "telegraph.co.uk", "theathletic.com", "barrons.com",
+]
+
+[twitter]
+channels = []
+users = []
+
+[video]
+channels = []
+users = []

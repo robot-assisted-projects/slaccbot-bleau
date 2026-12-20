@@ -1,0 +1,229 @@
+import json
+import tomllib
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from bleau.bot import MODIFICATIONS, Bot
+from bleau.replies import HINT
+from bleau.state import State
+
+
+class Synchronous:
+    def submit(self, fn, *args):
+        fn(*args)
+        return True
+
+
+class BotTest(unittest.TestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.client.chat_postMessage.return_value = {"ts": "reply"}
+        self.client.conversations_info.return_value = {
+            "channel": {"name": MODIFICATIONS}
+        }
+        self.client.files_upload_v2.return_value = {"files": [{"id": "F1"}]}
+        self.github = Mock()
+        self.github.draft.return_value = "https://github.com/example/a/pull/7"
+        self.settings = tomllib.loads(Path("listeners.toml").read_text())
+        self.state = State(":memory:")
+        self.addCleanup(self.state.db.close)
+        self.bot = Bot(
+            self.client, self.state, self.settings, "team", "BOT", self.github
+        )
+        self.bot.quick = self.bot.media = self.bot.proposals = Synchronous()
+
+    def send(self, text, event_id="event", **extra):
+        event = dict(
+            channel_type="channel",
+            channel="C",
+            ts="parent",
+            user="user",
+            text=text,
+            type="message",
+        )
+        self.bot.handle(dict(event=event | extra, team_id="team", event_id=event_id))
+
+    def test_slack_threads_and_retries(self):
+        for _ in range(2):
+            self.send(
+                "<https://twitter.com/slug/status/4?a=1&amp;b=2|Twitter> https://x.com/slug/status/4?a=1&b=2",
+                thread_ts="root",
+            )
+        self.client.chat_postMessage.assert_called_once_with(
+            channel="C",
+            thread_ts="root",
+            text="<https://xnotme.com/slug/status/4?a=1&amp;b=2>\n" + HINT,
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+        self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
+
+    def test_archive_link(self):
+        self.send(
+            "See (https://www.nytimes.com/story?token=secret#hash).",
+            channel_type="group",
+        )
+        self.assertEqual(
+            self.client.chat_postMessage.call_args.kwargs["text"],
+            "<https://archive.is/newest/https://www.nytimes.com/story>\n" + HINT,
+        )
+
+    def test_spoofed_hosts_and_non_posts(self):
+        self.send(
+            "https://twitter.com.evil.test/x https://notwsj.com/a https://evil@x.com/x https://x.com:8080/post https://[bad/ https://youtube.com/playlist?list=123 https://www.reddit.com/r/videos/"
+        )
+        self.assertFalse(self.client.mock_calls)
+
+    @patch("bleau.replies.fetch_video", return_value=b"mp4")
+    def test_denylist_is_independent(self, fetch):
+        for config in self.settings.values():
+            self.assertEqual(config["channels"], [])
+            self.assertEqual(config["users"], [])
+        self.settings["twitter"]["channels"] = ["C"]
+        self.settings["archive"]["users"] = ["user"]
+        self.send(
+            "https://nytimes.com/a https://x.com/a https://youtu.be/test", thread_ts="t"
+        )
+        self.client.chat_postMessage.assert_not_called()
+        self.client.files_upload_v2.assert_called_once_with(
+            channel="C",
+            thread_ts="t",
+            initial_comment=HINT,
+            file=b"mp4",
+            filename="video.mp4",
+            title="Video",
+        )
+        self.settings["video"]["users"] = ["user"]
+        self.send("https://youtu.be/test", "again")
+        fetch.assert_called_once()
+
+    @patch("bleau.replies.fetch_video", return_value=None)
+    def test_video_candidates(self, fetch):
+        for n, link in enumerate(
+            [
+                "instagram.com/reel/abc/",
+                "www.youtube.com/shorts/a",
+                "tiktok.com/@someone/video/123",
+                "vm.tiktok.com/abc",
+                "old.reddit.com/r/test/comments/abc/title",
+                "www.reddit.com/r/cats/s/abc",
+                "v.redd.it/test",
+                "reddit.com/comments/123",
+                "vimeo.com/123",
+                "streamable.com/abc",
+                "clips.twitch.tv/Test",
+                "www.dailymotion.com/video/test",
+            ]
+        ):
+            self.send("https://" + link, str(n))
+            fetch.assert_called_with("https://" + link)
+        self.client.files_upload_v2.assert_not_called()
+
+    def test_only_owned_replies_deleted(self):
+        self.state.save("C", "reply")
+        item = {"type": "message", "channel": "C", "ts": "reply"}
+        self.send("", "a", type="reaction_added", reaction="heart", item=item)
+        self.send(
+            "", "b", type="reaction_added", reaction="x", item_user="other", item=item
+        )
+        self.client.reactions_get.return_value = {"message": {"user": "BOT"}}
+        self.send(
+            "", "c", type="reaction_added", reaction="x", item=item | {"ts": "pr"}
+        )
+        self.client.chat_delete.assert_not_called()
+        self.send("", "d", type="reaction_added", reaction="x", item=item)
+        self.client.chat_delete.assert_called_once_with(channel="C", ts="reply")
+        self.assertIsNone(self.state.lookup("C", "reply"))
+
+    def test_video_share_delayed(self):
+        self.state.save("C", file="F1")
+        self.client.reactions_get.return_value = {
+            "message": {"user": "BOT", "files": [{"id": "F1"}]}
+        }
+        self.send(
+            "",
+            type="reaction_added",
+            reaction="x",
+            item={"type": "message", "channel": "C", "ts": "reply"},
+        )
+        self.client.files_delete.assert_called_once_with(file="F1")
+        self.client.chat_delete.assert_called_once_with(channel="C", ts="reply")
+
+    def test_file_reaction(self):
+        self.state.save("C", "ts", "F1")
+        self.send(
+            "", type="reaction_added", reaction="x", item={"type": "file", "file": "F1"}
+        )
+        self.client.files_delete.assert_called_once_with(file="F1")
+
+    def test_future_dm_route_cannot_propose_or_reply(self):
+        manifest = json.loads(Path("slack-manifest.json").read_text())
+        self.assertIn(
+            "message.im", manifest["settings"]["event_subscriptions"]["bot_events"]
+        )
+        self.assertIn("im:history", manifest["oauth_config"]["scopes"]["bot"])
+        self.assertFalse(
+            manifest["features"]["app_home"]["messages_tab_read_only_enabled"]
+        )
+        self.bot.direct_message = Mock()
+        self.send("<@BOT> change https://x.com/test", channel_type="im")
+        self.bot.direct_message.assert_called_once()
+        self.github.draft.assert_not_called()
+        self.assertFalse(self.client.mock_calls)
+
+    def test_reject_unauthorized_requests(self):
+        self.bot.handle(dict(team_id="wrong", event_id="a", event={"type": "message"}))
+        for n, extra in enumerate(
+            [
+                dict(bot_id="bot"),
+                dict(app_id="app"),
+                dict(user="BOT"),
+                dict(channel_type="mpim"),
+                dict(subtype="message_changed"),
+                dict(user_team="external"),
+            ]
+        ):
+            self.send("<@BOT> change", str(n), **extra)
+        self.send("Please change this @Slaccbot Bleau")
+        self.client.conversations_info.assert_not_called()
+        self.client.conversations_info.return_value = {
+            "channel": {"name": "slaccbot_bleau"}
+        }
+        self.send("<@BOT> change", "wrong")
+        self.client.conversations_info.return_value = {
+            "channel": {"name": MODIFICATIONS, "is_ext_shared": True}
+        }
+        self.send("<@BOT> change", "external")
+        self.github.draft.assert_not_called()
+        self.client.chat_postMessage.assert_not_called()
+
+    def test_mention_to_draft_in_same_channel(self):
+        self.send("<@BOT> improve this")
+        self.github.draft.assert_called_once_with("improve this")
+        posts = [c.kwargs for c in self.client.chat_postMessage.call_args_list]
+        self.assertTrue(
+            any(
+                p["thread_ts"] is None
+                and p["channel"] == "C"
+                and "/pull/7" in p["text"]
+                for p in posts
+            )
+        )
+        self.send("<@BOT> do it again", "too-soon")
+        self.github.draft.assert_called_once()
+        self.send("<@BOT> another", "new-user", user="different")
+        self.assertEqual(self.github.draft.call_count, 2)
+
+    def test_join_all_pages_and_new_public_channels(self):
+        self.client.conversations_list.side_effect = [
+            {
+                "channels": [{"id": "A", "is_member": True}],
+                "response_metadata": {"next_cursor": "next"},
+            },
+            {"channels": [{"id": "B"}, {"id": "C", "is_private": True}]},
+        ]
+        self.bot.subscribe()
+        self.client.conversations_join.assert_called_once_with(channel="B")
+        self.send("", type="channel_created", channel={"id": "D"})
+        self.client.conversations_join.assert_called_with(channel="D")

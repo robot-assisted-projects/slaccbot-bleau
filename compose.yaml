@@ -1,0 +1,52 @@
+name: slaccbot-bleau
+x-worker: &worker
+  init: true
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 96
+  cpus: 1.0
+  mem_limit: 256m
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
+  logging:
+    options: {max-size: "5m", max-file: "2"}
+
+services:
+  bot:
+    <<: *worker
+    build: {context: ., target: bot}
+    mem_limit: 512m
+    depends_on: [media]
+    networks: [slack, clips]
+    environment:
+      SLACK_DOMAIN: ${SLACK_DOMAIN:?set the Slack workspace subdomain in .env}
+    secrets: [slack_app, slack_bot]
+    volumes: [state:/state]
+  media:
+    <<: *worker
+    build: {context: ., target: media}
+    depends_on: [proxy]
+    networks: [clips]
+    cpus: 2.0
+    mem_limit: 1g
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=384m"]
+  proxy:
+    <<: *worker
+    build: {context: ., target: proxy}
+    networks: [clips, video-egress]
+
+volumes:
+  state:
+
+secrets:
+  slack_app: {file: ./secrets/slack_app}
+  slack_bot: {file: ./secrets/slack_bot}
+
+networks:
+  slack:
+  video-egress:
+  clips:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

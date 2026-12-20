@@ -1,0 +1,78 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from workers import media, pi
+from workers.proxy import public
+
+
+class WorkersTest(unittest.TestCase):
+    def test_reject_non_public_targets(self):
+        for addr in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "172.17.0.1",
+            "192.168.1.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+        ]:
+            self.assertFalse(public(addr), addr)
+        self.assertTrue(public("1.1.1.1"))
+
+    @patch("workers.media.run")
+    def test_no_arbitrary_sources(self, run):
+        for source in [
+            "file:///etc/hosts",
+            "http://localhost/",
+            "https://youtu.be.evil/1",
+            "https://youtube.com@localhost/watch?v=123",
+            "https://reddit.com/r/cats/",
+        ]:
+            self.assertIsNone(media.download({"url": source}, Path("/tmp")))
+        run.assert_not_called()
+
+    def test_only_native_reddit_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def fake(args, timeout, **kwargs):
+                if args[0] == "yt-dlp":
+                    self.assertEqual(args[args.index("--use-extractors") + 1], "Reddit")
+                    self.assertEqual(args[-1], "https://www.reddit.com/comments/123")
+                    self.assertIn("--no-playlist", args)
+                    self.assertNotIn("SLACK_BOT_TOKEN", kwargs["env"])
+                    (Path(tmp) / "clip.mp4").write_bytes(b"video")
+                    return
+                self.assertEqual(args[0], "ffprobe")
+                return json.dumps({"streams": streams})
+
+            data = {"url": "https://redd.it/123"}
+            with patch("workers.media.run", side_effect=fake):
+                streams = []
+                self.assertIsNone(media.download(data, Path(tmp)))
+                streams = [{"codec_type": "video", "height": 100, "width": 80}]
+                self.assertEqual(media.download(data, Path(tmp)), b"video")
+
+    def test_pi_receives_no_tools_or_production_secrets(self):
+        with (
+            patch.dict(
+                "os.environ",
+                {"PI_MODEL": "sample", "SLACK_BOT_TOKEN": "s", "GITHUB_TOKEN": "g"},
+            ),
+            patch.object(Path, "read_text", return_value="model-only"),
+            patch("workers.pi.run") as run,
+        ):
+            pi.propose({"request": "change me"}, Path("/tmp"))
+            flags = run.call_args.args[0]
+            self.assertTrue(
+                {"--no-tools", "--no-mcp", "--no-extensions", "--no-session"}
+                <= set(flags)
+            )
+            env = run.call_args.kwargs["env"]
+            self.assertNotIn("SLACK_BOT_TOKEN", env)
+            self.assertNotIn("GITHUB_TOKEN", env)
+            self.assertNotIn("change me", flags)
