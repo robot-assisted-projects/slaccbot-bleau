@@ -61,7 +61,12 @@ class WorkersTest(unittest.TestCase):
         with (
             patch.dict(
                 "os.environ",
-                {"PI_MODEL": "sample", "SLACK_BOT_TOKEN": "s", "GITHUB_TOKEN": "g"},
+                {
+                    "PI_MODEL": "deepseek-v4-pro",
+                    "SLACK_BOT_TOKEN": "s",
+                    "GITHUB_TOKEN": "g",
+                    "OPENAI_API_KEY": "unrelated",
+                },
             ),
             patch.object(Path, "read_text", return_value="model-only"),
             patch("workers.pi.run") as run,
@@ -73,6 +78,13 @@ class WorkersTest(unittest.TestCase):
                 <= set(flags)
             )
             env = run.call_args.kwargs["env"]
+            self.assertEqual(flags[flags.index("--provider") + 1], "deepseek")
+            self.assertEqual(flags[flags.index("--model") + 1], "deepseek-v4-pro")
+            self.assertEqual(flags[flags.index("--thinking") + 1], "high")
+            self.assertEqual(env["DEEPSEEK_API_KEY"], "model-only")
+            self.assertEqual(env["HTTPS_PROXY"], "http://model-proxy:8080")
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertNotIn("model-only", flags)
             self.assertNotIn("SLACK_BOT_TOKEN", env)
             self.assertNotIn("GITHUB_TOKEN", env)
             self.assertNotIn("change me", flags)

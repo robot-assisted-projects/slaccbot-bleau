@@ -12,7 +12,7 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 
 Each listener reply includes “react with x to delete this reply”. Anyone can react with ❌ (`:x:`). The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
 
-Any workspace member can mention **@Slaccbot Bleau** in **#slaccbot-bleau-modifications** with a request such as “Add another publisher to the archive listener”. Use a real Slack mention. The bot acknowledges in the thread and posts the resulting draft PR link in the same channel. **Do not send secrets.** Pi sends the request and selected repository files to the model provider. Proposed code is public. DMs are reserved for future use and currently do nothing.
+Any workspace member can mention **@Slaccbot Bleau** in **#slaccbot-bleau-modifications** with a request such as “Add another publisher to the archive listener”. Use a real Slack mention. The bot acknowledges in the thread and posts the resulting draft PR link in the same channel. **Do not send secrets.** Pi sends the request and selected repository files to DeepSeek. Proposed code is public. DMs are reserved for future use and currently do nothing.
 
 ## Install the Slack app
 
@@ -54,12 +54,18 @@ gh api --method POST repos/robot-assisted-projects/slaccbot-bleau/rulesets --inp
 ```
 
 2. Keep [CODEOWNERS](.github/CODEOWNERS) on `main` with only `* @fine-fiddle`. That account must retain write access. Other reviewers can comment or submit reviews, but only @fine-fiddle can satisfy the [required owner approval](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners). Mark the draft ready for review before approval. Admins can change repository settings.
-3. As **robot-assistant**, issue a fine-grained GitHub token restricted to this repository with **Contents** and **Pull requests** read/write, plus default metadata read. Do not grant administration or workflow permissions. Create a separate, budget-limited OpenAI project key for Pi. The default model is `gpt-5-mini`, configurable with `PI_MODEL` in `.env`.
+3. As **robot-assistant**, issue a fine-grained GitHub token restricted to this repository with **Contents** and **Pull requests** read/write, plus default metadata read. Do not grant administration or workflow permissions. Create a dedicated DeepSeek API key for Pi. Pi uses the [DeepSeek API](https://api-docs.deepseek.com/quick_start/pricing/) with high reasoning and defaults to `deepseek-flash`. This alias follows the current Flash release.
 4. Enter the two new secrets, skipping existing values. Start the combined stack.
 
 ```sh
 python3 scripts/set-secrets.py
 docker compose -f compose.yaml -f compose.pi.yaml up -d --build --force-recreate
+```
+
+To switch models later, set `PI_MODEL` in `.env` to another DeepSeek model ID supported by Pi, such as `deepseek-v4-pro`. Recreate just Pi to apply the change. Keep the API key in `secrets/model_key`.
+
+```sh
+docker compose -f compose.yaml -f compose.pi.yaml up -d --no-deps --force-recreate pi
 ```
 
 The bot checks the robot identity, owner file, owner access and [active rules on main](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) before asking Pi and again before publishing. It refuses visible bypass entries. GitHub can hide bypass settings from non-admin tokens, so verify the empty list in Settings. The bot creates a fresh `bleau/` branch and a draft PR. It never approves, merges, restarts or deploys proposals. Requests are limited to 3,000 characters, one per member every five minutes and twelve per hour overall.
@@ -69,7 +75,7 @@ The bot checks the robot identity, owner file, owner access and [active rules on
 - [listeners.toml](listeners.toml) contains separate, initially empty `channels` and `users` exclusion lists for each listener. Use Slack IDs. Rebuild the bot after changes. The publisher list is a heuristic. Free articles can match, unknown publishers can be missed, and a snapshot may not exist.
 - Video sources include Instagram, YouTube, TikTok, Reddit, Vimeo, Dailymotion, Streamable, Twitch and Facebook. The media service accepts individual post URLs, uses yt-dlp with Node and FFmpeg, and checks the result with ffprobe. It considers the first item, prefers 720p, limits the final file to 80 MiB and times out yt-dlp after 180 seconds. Private, blocked, unsupported or oversized media can be skipped. No site cookies are stored.
 - Downloads and partial files are cleaned up in a temporary directory on success or failure. Only the bytes enter the Slack process. There is no persistent media volume. Linux [tmpfs may use swap](https://docs.docker.com/engine/storage/tmpfs/). SQLite retains reply identifiers for deletion, event IDs for 24 hours and recent request timestamps for rate limiting. Work queues are bounded and in memory, so overload or restart can drop work.
-- The media and Pi workers run as non-root with separate internal networks, read-only roots, resource limits and temporary scratch space. The media proxy accepts only HTTPS tunnels to public IPv4 addresses. Pi's proxy restricts connections to the OpenAI API. Neither worker has production secrets, a Docker socket or a mounted checkout. Pi gets only its model key.
+- The media and Pi workers run as non-root with separate internal networks, read-only roots, resource limits and temporary scratch space. The media proxy accepts only HTTPS tunnels to public IPv4 addresses. Pi's proxy restricts connections to the DeepSeek API. Neither worker has production secrets, a Docker socket or a mounted checkout. Pi gets only its model key.
 - [Pi](https://pi.dev/) runs in print mode with tools, MCP, extensions, skills and session persistence disabled. It returns file contents as JSON. The bot checks paths, size and syntax without executing proposed code. Only Python in `bleau/` and `tests/`, this README and `listeners.toml` can change. Review the complete diff, including tests and any changes to the bot's own checks. Containers share the host kernel. Use a disposable VM for higher-risk reviews.
 
 ## Development

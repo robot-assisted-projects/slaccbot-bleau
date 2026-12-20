@@ -12,7 +12,7 @@ services:
     networks: [proposals]
     secrets: [model_key]
     environment:
-      PI_MODEL: ${PI_MODEL:-gpt-5-mini}
+      PI_MODEL: ${PI_MODEL:-deepseek-flash}
     init: true
     restart: unless-stopped
     read_only: true
@@ -29,7 +29,7 @@ services:
       file: compose.yaml
       service: proxy
     environment:
-      ONLY_HOST: api.openai.com
+      ONLY_HOST: api.deepseek.com
     networks: !override [proposals, model-egress]
 
 networks:

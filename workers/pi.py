@@ -23,7 +23,7 @@ def propose(data, tmp):
         "PI_OFFLINE": "1",
         "NODE_USE_ENV_PROXY": "1",
         "HTTPS_PROXY": "http://model-proxy:8080",
-        "OPENAI_API_KEY": Path("/run/secrets/model_key").read_text().strip(),
+        "DEEPSEEK_API_KEY": Path("/run/secrets/model_key").read_text().strip(),
     }
     args = [
         "pi",
@@ -34,9 +34,11 @@ def propose(data, tmp):
         "--no-skills",
         "--no-prompt-templates",
         "--provider",
-        "openai",
+        "deepseek",
         "--model",
         os.environ["PI_MODEL"],
+        "--thinking",
+        "high",
         "--system-prompt",
         SYSTEM,
         "--print",
