@@ -4,6 +4,11 @@
     "description": "Shares archive and X links, uploads videos in threads, and drafts changes by mention in #slaccbot-bleau-modifications."
   },
   "features": {
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
     "bot_user": {
       "display_name": "Slaccbot Bleau",
       "always_online": true
@@ -17,6 +22,7 @@
         "channels:join",
         "groups:history",
         "groups:read",
+        "im:history",
         "chat:write",
         "files:write",
         "reactions:read"
@@ -29,6 +35,7 @@
         "channel_created",
         "message.channels",
         "message.groups",
+        "message.im",
         "reaction_added"
       ]
     },
