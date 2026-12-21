@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,10 +9,30 @@ from bleau.channels import MODIFICATIONS, TROUBLESHOOTING
 from bleau.diagnostics import DAY, Context
 from bleau.services import MediaFailure
 from bleau.state import State
+from bleau.status import summary
 from tests.test_bot import BotFixture
 
 
 class RetentionTest(unittest.TestCase):
+    def test_status_during_first_start_and_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            self.assertEqual(list(summary(directory)), [])
+            path = directory / "bot.sqlite"
+            db = sqlite3.connect(path)
+            db.execute("CREATE TABLE events (id TEXT PRIMARY KEY, created INTEGER)")
+            db.close()
+            self.assertEqual(list(summary(directory)), [])
+            state = State(path)
+            try:
+                state.history.service("socket_connected", "success")
+                self.assertEqual(
+                    list(summary(directory))[0][1:],
+                    ("service", "success", "socket_connected", 1),
+                )
+            finally:
+                state.db.close()
+
     def test_exact_cutoff_and_idle_purge_leave_owned_replies(self):
         state = State(":memory:")
         self.addCleanup(state.db.close)
