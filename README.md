@@ -68,7 +68,18 @@ To switch models later, set `PI_MODEL` in `.env` to another DeepSeek model ID su
 docker compose -f compose.yaml -f compose.pi.yaml up -d --no-deps --force-recreate pi
 ```
 
-The bot checks the robot identity, owner file, owner access and [active rules on main](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) before asking Pi and again before publishing. It refuses visible bypass entries. GitHub can hide bypass settings from non-admin tokens, so verify the empty list in Settings. The bot creates a fresh `bleau/` branch and a draft PR. It never approves, merges, restarts or deploys proposals. Requests are limited to 3,000 characters, one per member every five minutes and twelve per hour overall.
+The bot checks the robot identity, owner file, owner access and [active rules on main](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) before asking Pi and again before publishing. It pauses if GitHub hides the bypass list, if the robot has an exception or if an unrecognized exception is present. The bot creates a fresh `bleau/` branch and a draft PR. It never approves, merges, restarts or deploys proposals. Requests are limited to 3,000 characters, one per member every five minutes and twelve per hour overall.
+
+### Optional direct pushes from the trusted host
+
+Keep the default rules above until you have a separate credential for direct maintenance. Slack proposals always go through a draft PR and require @fine-fiddle to review. Never give `robot-assistant`, a team, a repository role or the Slack token a bypass.
+
+1. Install the version of the bot that understands the deploy-key exception. Import [main-history-ruleset.json](main-history-ruleset.json) as a second active ruleset with no bypass entries. This always blocks force pushes and deletion of `main`, even for the maintenance key.
+2. Check [Deploy keys](https://github.com/robot-assisted-projects/slaccbot-bleau/settings/keys) before granting an exception. GitHub grants the exception to the [deploy key actor type](https://docs.github.com/en/rest/repos/rules), so **every writable deploy key on this repository** could push directly. Use this option only when the trusted host has the sole writable key.
+3. Keep a unique SSH private key outside the checkout, containers and build contexts. Register its public key on this repository alone with write access. In the **Slaccbot Bleau owner approval** ruleset, add only **Deploy keys** with **Always allow**. Leave the branch history ruleset unchanged.
+4. Use that key only for ordinary fast-forward pushes of work requested directly by the owner. Keep the commit author as `robot-assistant`. Never use the key to publish Slack suggestions or merge their branches. Anyone with the private key can push, so protect access to the host.
+
+To revoke direct pushes, remove the deploy key exception and delete the maintenance key from GitHub. The original Slack review workflow continues with an empty bypass list.
 
 ## Operating limits and isolation
 

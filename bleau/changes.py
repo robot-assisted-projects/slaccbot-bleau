@@ -81,7 +81,8 @@ class GitHub:
             "maintain",
         ):
             raise ApprovalRequired("code owner lacks write access")
-        for rule in self.api("/rules/branches/main"):
+        rules = self.api("/rules/branches/main")
+        for rule in rules:
             params = rule.get("parameters", {})
             if (
                 rule["type"] == "pull_request"
@@ -91,12 +92,46 @@ class GitHub:
                 and params.get("required_approving_review_count", 0) >= 1
             ):
                 policy = self.api(f"/rulesets/{int(rule['ruleset_id'])}")
-                if (
-                    policy.get("enforcement") == "active"
-                    and policy.get("bypass_actors", []) == []
+                if policy.get("enforcement") != "active":
+                    continue
+                bypass = policy.get("bypass_actors")
+                if bypass == [] or self._maintenance_exception(
+                    bypass, rules, rule["ruleset_id"]
                 ):
                     return commit
         raise ApprovalRequired("missing enforced owner ruleset")
+
+    def _maintenance_exception(self, bypass, rules, review_rule_id):
+        """Only the SSH deploy-key actor can skip review. The Slack PAT cannot."""
+        if not isinstance(bypass, list) or len(bypass) != 1:
+            return False
+        actor = bypass[0]
+        if (
+            actor.get("actor_type") != "DeployKey"
+            or actor.get("bypass_mode") != "always"
+            or actor.get("actor_id") is not None
+        ):
+            return False
+        # A bypass covers every rule in its ruleset. Check for independent
+        # history protection among the rules GitHub actually applies to main.
+        required = {"deletion", "non_fast_forward"}
+        history = {}
+        for rule in rules:
+            if rule.get("ruleset_source") != REPO or rule["type"] not in required:
+                continue
+            rule_id = rule["ruleset_id"]
+            if rule_id != review_rule_id:
+                history.setdefault(rule_id, set()).add(rule["type"])
+        for rule_id, protections in history.items():
+            policy = self.api(f"/rulesets/{int(rule_id)}")
+            if (
+                policy.get("enforcement") == "active"
+                and policy.get("bypass_actors") == []
+            ):
+                required -= protections
+                if not required:
+                    return True
+        return False
 
     def snapshot(self, base):
         tree = self.api(f"/git/trees/{base}?recursive=1")
