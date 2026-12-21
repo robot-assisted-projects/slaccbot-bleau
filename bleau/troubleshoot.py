@@ -23,7 +23,12 @@ streams the file in chunks ({TRANSFER_LIMIT}s total for sending, up to {IDLE_LIM
 for a receipt, then shares in the thread. During transfer, sent_bytes is a
 lower bound updated every 4 MiB. No automatic repost after a failed upload.
 no_output means no usable file, possibly filtered or over limit, not a known cause.
-React with :x: to remove a recorded listener reply. Mentions ask for help, except
+Diagnostics keep stage timings, file size and sent bytes when available, known
+Slack and HTTP error codes, and outcomes for 24h. Older failures may lack these
+details. Never infer missing measurements from a prior answer.
+React with :x: to remove a recorded listener reply. After an answer, the same
+member can follow up in that thread without another mention for 24h. The
+original diagnostic scope stays in effect. Mentions ask for help, except
 in #slaccbot-bleau-modifications where they ask Pi for a public draft PR needing
 @fine-fiddle review. No automatic deployment. No changes via support or DMs."""
 
@@ -76,7 +81,7 @@ def fallback(report):
 
 def respond(client, channel, thread, text):
     # A Slack plain_text block prevents model output from creating mentions or links.
-    client.chat_postMessage(
+    return client.chat_postMessage(
         channel=channel,
         thread_ts=thread,
         mrkdwn=False,
@@ -90,7 +95,7 @@ def respond(client, channel, thread, text):
 
 class Troubleshooter:
     def __init__(
-        self, client, channels, state, settings, queue, use_pi, drafts_enabled
+        self, client, channels, state, settings, queue, use_pi, drafts_enabled, bot_id
     ):
         self.client = client
         self.channels = channels
@@ -99,20 +104,20 @@ class Troubleshooter:
         self.queue = queue
         self.use_pi = use_pi
         self.drafts_enabled = drafts_enabled
+        self.bot_id = bot_id
 
-    def ask(self, context, user, request, parent, route):
-        channel, thread = context.channel, context.thread
-        if not request or len(request) > 1500:
+    def ask(self, question, route):
+        if not question.text or len(question.text) > 1500:
             msg = "Mention me with a troubleshooting question of 1–1,500 characters. Leave out secrets."
-        elif not self.state.admit(user, question=True):
+        elif not self.state.admit(question.member, question=True):
             msg = "Questions are limited to one every 15 seconds per person and 60 per hour overall."
-        elif not self.queue.submit(self.troubleshoot, context, parent, request, route):
+        elif not self.queue.submit(self.troubleshoot, question, route):
             msg = "The troubleshooting queue is full. Please try again later."
         else:
             return
-        respond(self.client, channel, thread, msg)
+        respond(self.client, question.context.channel, question.context.thread, msg)
 
-    def answer(self, context, question, report):
+    def answer(self, context, question, report, prior):
         diagnoses = {}
         for row in report["groups"]:
             if "mean_upload_seconds" in row:
@@ -129,6 +134,7 @@ class Troubleshooter:
                     "flow": FLOW,
                     "archive_publishers": self.settings["archive"]["publishers"],
                     "evidence": report,
+                    **({"previous_exchange": prior} if prior else {}),
                 }
             )
             # Pi can select a prepared explanation from this scoped report only.
@@ -142,10 +148,12 @@ class Troubleshooter:
         self.state.history.start(context, "support").step("fallback", "failed", reason)
         return fallback(report)
 
-    def troubleshoot(self, context, parent, question, route):
+    def troubleshoot(self, question, route):
+        context = question.context
         channel, thread = context.channel, context.thread
         if self.channels.route(channel) != route:
             return
+        scope = question.scope(route)
         try:
             if route == "workspace":
                 report = self.state.history.workspace(self.channels.public_ids())
@@ -158,11 +166,26 @@ class Troubleshooter:
                     name: services.probe(name) for name in workers
                 }
             else:
+                parent = thread if scope == "thread" else None
                 report = self.state.history.local(channel, parent)
-            response = self.answer(context, question, report)
+            prior = None
+            if question.previous and self.use_pi:
+                pair = question.previous.read(
+                    self.client, context, question.member, self.bot_id
+                )
+                if pair:
+                    prior = {
+                        role: clean_question(text, self.settings)[:1500]
+                        for role, text in pair.items()
+                    }
+            response = self.answer(context, question.text, report, prior)
         except Exception:
             response = (
                 "I couldn’t check that diagnostic history. Please try again later."
             )
         if self.channels.route(channel) == route:
-            respond(self.client, channel, thread, response)
+            result = respond(self.client, channel, thread, response)
+            if result.get("ts"):
+                self.state.threads.remember(
+                    context, question.member, scope, question.ts, result["ts"]
+                )

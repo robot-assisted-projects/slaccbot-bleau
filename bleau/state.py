@@ -5,6 +5,7 @@ import threading
 import time
 
 from .diagnostics import DAY, History
+from .threads import SupportThreads
 
 
 class State:
@@ -22,12 +23,16 @@ class State:
             CREATE TABLE IF NOT EXISTS questions (member TEXT, created INTEGER);
         """)
         self.history = History(self.db, self.lock)
+        self.threads = SupportThreads(self.db, self.lock)
         self.purge()
 
     def purge(self):
         now = time.time()
         with self.lock, self.db:
             self.db.execute("DELETE FROM diagnostics WHERE created<=?", (now - DAY,))
+            self.db.execute(
+                "DELETE FROM support_threads WHERE updated<=?", (now - DAY,)
+            )
             self.db.execute("DELETE FROM events WHERE created<=?", (now - DAY,))
             self.db.execute("DELETE FROM requests WHERE created<=?", (now - 3600,))
             self.db.execute("DELETE FROM questions WHERE created<=?", (now - 3600,))

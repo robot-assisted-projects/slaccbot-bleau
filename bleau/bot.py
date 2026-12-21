@@ -71,6 +71,7 @@ class Bot:
             Queue(1, 8),
             support_pi,
             github is not None,
+            bot_id,
         )
         self.replies = Replies(client, state, bot_id)
         self.quick = Queue(3, 100)
@@ -123,7 +124,6 @@ class Bot:
             return
         channel = event["channel"]
         thread = event.get("thread_ts") or event["ts"]
-        text = event.get("text", "")
         internal = (
             not payload.get("is_ext_shared_channel")
             and event.get("user_team", self.team) == self.team
@@ -132,14 +132,10 @@ class Bot:
         context = Context(
             channel, thread, internal and event["channel_type"] == "channel"
         )
-        if self.mention.search(text) and internal:
-            self.quick.submit(
-                self.route_mention,
-                context,
-                event["user"],
-                self.mention.sub("", text).strip(),
-                event.get("thread_ts"),
-            )
+        if internal and (
+            question := self.state.threads.question(context, event, self.mention)
+        ):
+            self.quick.submit(self.route_question, question)
             return
         for decision in decisions(event, self.settings):
             trace = self.state.history.start(context, decision.feature, decision.site)
@@ -183,12 +179,17 @@ class Bot:
     def direct_message(self, event):
         """Reserved for future DM features. Never dispatch channel listeners here."""
 
-    def route_mention(self, context, user, request, parent):
-        route = self.channels.route(context.channel)
+    def route_question(self, question):
+        route = self.channels.route(question.context.channel)
         if route == "modifications":
-            self.request_change(context, user, request)
-        elif route == "local" or (route == "workspace" and context.public):
-            self.support.ask(context, user, request, parent, route)
+            if question.mentioned:
+                self.request_change(question.context, question.member, question.text)
+        elif route == "local" or (route == "workspace" and question.context.public):
+            if question.previous and (question.previous.scope == "workspace") != (
+                route == "workspace"
+            ):
+                return
+            self.support.ask(question, route)
 
     def request_change(self, context, user, request):
         channel, thread = context.channel, context.thread
