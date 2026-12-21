@@ -4,7 +4,7 @@ from slack_sdk.errors import SlackApiError
 
 from .services import fetch_video
 
-HINT = "react with x to delete this reply"
+HINT = "react with ❌ to delete this reply"
 
 
 def post(client, channel, text, thread=None):
