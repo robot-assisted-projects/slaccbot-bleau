@@ -1,12 +1,13 @@
 # Optional overlay. The Pi service gets only the model credential.
 services:
   bot:
-    depends_on: [pi]
-    networks: [proposals]
+    depends_on: [pi, support]
+    networks: [proposals, troubleshooting]
     environment:
       DRAFTS: "1"
+      SUPPORT_PI: "1"
     secrets: [github]
-  pi:
+  pi: &pi
     build: {context: ., target: pi}
     depends_on: [model-proxy]
     networks: [proposals]
@@ -22,18 +23,27 @@ services:
     pids_limit: 64
     mem_limit: 768m
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
-    logging:
-      options: {max-size: "5m", max-file: "2"}
+    logging: {driver: none}
+  support:
+    <<: *pi
+    networks: [troubleshooting]
+    environment:
+      PI_MODEL: ${PI_MODEL:-deepseek-flash}
+      PI_PROFILE: support
   model-proxy:
     extends:
       file: compose.yaml
       service: proxy
     environment:
       ONLY_HOST: api.deepseek.com
-    networks: !override [proposals, model-egress]
+    networks: !override [proposals, troubleshooting, model-egress]
 
 networks:
   model-egress:
+  troubleshooting:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
   proposals:
     internal: true
     driver_opts:

@@ -2,7 +2,7 @@
 
 from slack_sdk.errors import SlackApiError
 
-from .services import fetch_video
+from .services import MediaFailure, fetch_video
 
 HINT = "react with ❌ to delete this reply"
 
@@ -23,15 +23,19 @@ class Replies:
         self.state = state
         self.bot_id = bot_id
 
-    def link(self, channel, thread, url):
+    def link(self, channel, thread, url, trace):
+        trace.step("posting")
         safe = url.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         reply = post(self.client, channel, f"<{safe}>\n{HINT}", thread)
         self.state.save(channel, reply["ts"])
+        return reply["ts"]
 
-    def video(self, channel, thread, url):
+    def video(self, channel, thread, url, trace):
+        trace.step("downloading")
         media = fetch_video(url)
         if not media:
-            return
+            raise MediaFailure("no_video")
+        trace.step("uploading")
         uploaded = self.client.files_upload_v2(
             channel=channel,
             thread_ts=thread,
@@ -45,6 +49,7 @@ class Replies:
         entries = [e for group in shares.values() for e in group.get(channel, [])]
         ts = next((e["ts"] for e in entries if e.get("thread_ts") == thread), None)
         self.state.save(channel, ts, uploaded["id"])
+        return uploaded["id"]
 
     def _find(self, item):
         if item.get("type") == "file":
@@ -88,3 +93,4 @@ class Replies:
                 if exc.response["error"] != "message_not_found":
                     raise
         self.state.forget(*row)
+        self.state.history.removed(channel, file or ts)

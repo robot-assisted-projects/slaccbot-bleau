@@ -6,11 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 
 from .changes import ApprovalRequired
-from .listeners import actions
+from .channels import Channels
+from .diagnostics import Context
+from .listeners import decisions
 from .replies import Replies, post
+from .services import MediaFailure
+from .troubleshoot import Troubleshooter
 
 logger = logging.getLogger(__name__)
-MODIFICATIONS = "slaccbot-bleau-modifications"
 
 
 class Queue:
@@ -38,7 +41,19 @@ class Queue:
 
 
 class Bot:
-    def __init__(self, client, state, settings, team, bot_id, github=None):
+    def __init__(
+        self,
+        client,
+        state,
+        settings,
+        team,
+        bot_id,
+        github=None,
+        *,
+        modifications_id="",
+        troubleshooting_id="",
+        support_pi=False,
+    ):
         self.client = client
         self.state = state
         self.settings = settings
@@ -46,29 +61,32 @@ class Bot:
         self.bot_id = bot_id
         self.mention = re.compile(r"<@" + re.escape(bot_id) + r"(?:\|[^>]+)?>")
         self.github = github
+        self.channels = Channels(client, modifications_id, troubleshooting_id)
+        self.support = Troubleshooter(
+            client,
+            self.channels,
+            state,
+            settings,
+            Queue(1, 8),
+            support_pi,
+            github is not None,
+        )
         self.replies = Replies(client, state, bot_id)
         self.quick = Queue(3, 100)
         self.media = Queue(1, 10)
         self.proposals = Queue(1, 4)
 
     def subscribe(self):
-        cursor = None
-        while True:
-            page = self.client.conversations_list(
-                types="public_channel", exclude_archived=True, limit=200, cursor=cursor
-            )
-            for channel in page["channels"]:
-                if not channel.get("is_member"):
-                    self.join(channel)
-            cursor = page.get("response_metadata", {}).get("next_cursor")
-            if not cursor:
-                return
+        for channel in self.channels.public():
+            if not channel.get("is_member"):
+                self.join(channel)
 
     def join(self, channel):
         if not channel.get("is_private") and not channel.get("is_archived"):
             try:
                 self.client.conversations_join(channel=channel["id"])
             except Exception as exc:
+                self.state.history.service("channel_join", "failed")
                 logger.warning(
                     "Could not join %s (%s)", channel["id"], type(exc).__name__
                 )
@@ -105,51 +123,93 @@ class Bot:
         channel = event["channel"]
         thread = event.get("thread_ts") or event["ts"]
         text = event.get("text", "")
-        if (
-            self.mention.search(text)
-            and not payload.get("is_ext_shared_channel")
+        internal = (
+            not payload.get("is_ext_shared_channel")
             and event.get("user_team", self.team) == self.team
             and event.get("team", self.team) == self.team
-        ):
-            self.quick.submit(self.request_change, channel, thread, event["user"], text)
-        for listener, url in actions(event, self.settings):
-            if listener.upload:
-                self.media.submit(self.replies.video, channel, thread, url)
-            else:
-                self.quick.submit(self.replies.link, channel, thread, url)
+        )
+        context = Context(
+            channel, thread, internal and event["channel_type"] == "channel"
+        )
+        if self.mention.search(text) and internal:
+            self.quick.submit(
+                self.route_mention,
+                context,
+                event["user"],
+                self.mention.sub("", text).strip(),
+                event.get("thread_ts"),
+            )
+            return
+        for decision in decisions(event, self.settings):
+            trace = self.state.history.start(context, decision.feature, decision.site)
+            if decision.skip:
+                trace.step(
+                    "matched" if decision.target else "checked",
+                    "skipped",
+                    decision.skip,
+                )
+                continue
+            queue = self.media if decision.upload else self.quick
+            trace.step("queued")
+            if not queue.submit(self.deliver, context, decision, trace):
+                trace.step("rejected", "failed", "queue_full")
+
+    def deliver(self, context, decision, trace):
+        send = self.replies.video if decision.upload else self.replies.link
+        try:
+            reply_id = send(context.channel, context.thread, decision.target, trace)
+        except MediaFailure as exc:
+            outcome = (
+                "skipped"
+                if exc.reason in {"no_output", "no_video", "too_large"}
+                else "failed"
+            )
+            trace.step("stopped", outcome, exc.reason)
+        except Exception:
+            reason = {
+                "posting": "reply_failed",
+                "downloading": "media_worker_failed",
+                "uploading": "upload_failed",
+            }.get(trace.stage, "listener_failed")
+            trace.step("stopped", "failed", reason)
+            raise
+        else:
+            trace.step("posted", "success", reply_id=reply_id)
 
     def direct_message(self, event):
         """Reserved for future DM features. Never dispatch channel listeners here."""
 
-    def authorized_channel(self, channel):
-        info = self.client.conversations_info(channel=channel)["channel"]
-        return (
-            info.get("name") == MODIFICATIONS
-            and not info.get("is_ext_shared")
-            and not info.get("is_pending_ext_shared")
-            and not info.get("is_archived")
-        )
+    def route_mention(self, context, user, request, parent):
+        route = self.channels.route(context.channel)
+        if route == "modifications":
+            self.request_change(context, user, request)
+        elif route == "local" or (route == "workspace" and context.public):
+            self.support.ask(context, user, request, parent, route)
 
-    def request_change(self, channel, thread, user, text):
-        if not self.authorized_channel(channel):
-            return
-        request = self.mention.sub("", text).strip()
+    def request_change(self, context, user, request):
+        channel, thread = context.channel, context.thread
         if not request or len(request) > 3000:
             msg = "Mention me with a change request of 1–3,000 characters. Keep secrets out of public PRs."
         elif not self.github:
             msg = "Drafting is offline until GitHub and Pi are configured."
         elif not self.state.admit(user):
             msg = "Change requests are limited to one per person every five minutes and twelve per hour overall."
-        elif not self.proposals.submit(self.draft, channel, thread, request):
-            msg = "The drafting queue is full. Please try again later."
         else:
-            msg = "I’ll ask Pi for a draft PR. Proposed code will be public on GitHub."
+            trace = self.state.history.start(context, "proposal")
+            trace.step("queued")
+            if self.proposals.submit(self.draft, channel, thread, request, trace):
+                msg = "I’ll ask Pi for a draft PR. Proposed code will be public on GitHub."
+            else:
+                trace.step("rejected", "failed", "queue_full")
+                msg = "The drafting queue is full. Please try again later."
         post(self.client, channel, msg, thread)
 
-    def draft(self, channel, thread, request):
+    def draft(self, channel, thread, request, trace):
+        trace.step("drafting")
         try:
             link = self.github.draft(request)
         except ApprovalRequired:
+            trace.step("stopped", "failed", "approval_check_failed")
             post(
                 self.client,
                 channel,
@@ -158,6 +218,7 @@ class Bot:
             )
             return
         except Exception as exc:
+            trace.step("stopped", "failed", "draft_failed")
             logger.error("Draft failed (%s)", type(exc).__name__)
             post(
                 self.client,
@@ -166,5 +227,6 @@ class Bot:
                 thread,
             )
             return
-        if self.authorized_channel(channel):
+        trace.step("drafted", "success")
+        if self.channels.route(channel) == "modifications":
             post(self.client, channel, f"Draft PR for review by @fine-fiddle: <{link}>")

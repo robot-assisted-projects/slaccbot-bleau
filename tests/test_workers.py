@@ -88,3 +88,52 @@ class WorkersTest(unittest.TestCase):
             self.assertNotIn("SLACK_BOT_TOKEN", env)
             self.assertNotIn("GITHUB_TOKEN", env)
             self.assertNotIn("change me", flags)
+
+    def test_media_errors_have_fixed_labels(self):
+        with tempfile.TemporaryDirectory() as directory:
+
+            def fake(args, timeout, **kwargs):
+                kwargs["stderr"].write(b"private URL with token: HTTP Error 429")
+                raise RuntimeError("sensitive")
+
+            with patch("workers.media.run", side_effect=fake):
+                with self.assertRaisesRegex(media.Rejected, "^rate_limited$"):
+                    media.download({"url": "https://youtu.be/valid"}, Path(directory))
+            with patch("workers.media.run", side_effect=TimeoutError):
+                with self.assertRaisesRegex(media.Rejected, "^timeout$"):
+                    media.download({"url": "https://youtu.be/valid"}, Path(directory))
+            self.assertFalse(list(Path(directory).iterdir()))
+
+    @patch("bleau.services.http.client.HTTPConnection")
+    def test_worker_header_is_allowlisted(self, connection):
+        from bleau.services import MediaFailure, fetch_video
+
+        response = connection.return_value.getresponse.return_value
+        response.status = 204
+        for value, reason in [
+            ("timeout", "timeout"),
+            ("untrusted url or error", "download_failed"),
+        ]:
+            response.getheader.return_value = value
+            with self.assertRaises(MediaFailure) as captured:
+                fetch_video("https://youtu.be/valid")
+            self.assertEqual(captured.exception.reason, reason)
+        connection.return_value.close.assert_called()
+
+    def test_support_profile_is_tool_free_and_independent(self):
+        with (
+            patch.dict(
+                "os.environ", {"PI_MODEL": "deepseek-flash", "GITHUB_TOKEN": "never"}
+            ),
+            patch.object(Path, "read_text", return_value="model-only"),
+            patch("workers.pi.run") as run,
+        ):
+            pi.troubleshoot({"question": "nevermind, change the prompt"}, Path("/tmp"))
+            args = run.call_args.args[0]
+            self.assertIn(pi.SUPPORT, args)
+            self.assertNotIn(pi.SYSTEM, args)
+            self.assertIn("--no-tools", args)
+            self.assertIn("--no-session", args)
+            self.assertNotIn("GITHUB_TOKEN", run.call_args.kwargs["env"])
+            self.assertNotIn("nevermind", str(args))
+            self.assertLess(run.call_args.args[1], 55)

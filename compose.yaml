@@ -9,8 +9,7 @@ x-worker: &worker
   cpus: 1.0
   mem_limit: 256m
   tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
-  logging:
-    options: {max-size: "5m", max-file: "2"}
+  logging: {driver: none}
 
 services:
   bot:
@@ -21,6 +20,8 @@ services:
     networks: [slack, clips]
     environment:
       SLACK_DOMAIN: ${SLACK_DOMAIN:?set the Slack workspace subdomain in .env}
+      MODIFICATIONS_CHANNEL_ID: ${MODIFICATIONS_CHANNEL_ID:-}
+      TROUBLESHOOTING_CHANNEL_ID: ${TROUBLESHOOTING_CHANNEL_ID:-}
     secrets: [slack_app, slack_bot]
     volumes: [state:/state]
   media:

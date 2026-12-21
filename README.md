@@ -14,18 +14,41 @@ Each listener reply includes “react with ❌ to delete this reply”. Anyone c
 
 Any workspace member can mention **@Slaccbot Bleau** in **#slaccbot-bleau-modifications** with a request such as “Add another publisher to the archive listener”. Use a real Slack mention. The bot acknowledges in the thread and posts the resulting draft PR link in the same channel. **Do not send secrets.** Pi sends the request and selected repository files to DeepSeek. Proposed code is public. DMs are reserved for future use and currently do nothing.
 
+### Ask what happened
+
+Mention **@Slaccbot Bleau** in an internal channel the bot has joined. A mention goes to a single handler, so links in a question won't trigger another download. Answers appear in the thread.
+
+| Where you ask | What the bot can use | Example question |
+| --- | --- | --- |
+| In a thread in an ordinary channel | That thread's recorded activity | Why didn't this video upload? |
+| At the top level in an ordinary channel, including a private one | Recent activity in that channel alone | Have Instagram downloads failed here lately? |
+| **#slaccbot-bleau-troubleshooting** | Aggregates across internal public channels and worker connectivity checks | What percentage of video attempts failed over the last 24 hours? |
+| **#slaccbot-bleau-modifications** | Draft PR workflow only | Use the troubleshooting channel for questions. |
+
+The bot chooses scope before calling Pi and checks the channel again before posting. Global reports omit per-message traces, channel names, identifiers, private and externally shared activity. They include service events, such as a failed channel sync. Checks indicate whether a worker responds locally. A busy worker may time out, and a responsive worker can still encounter a blocked website.
+
+With the Pi overlay, a separate tool-free worker sends DeepSeek the current question, bot behavior, configured publisher domains and a bounded report. It has no checkout, Slack or GitHub credentials, database, or access to the proposal worker. The bot replaces Slack references, HTTP links and common token formats in questions. **Leave out secrets and sensitive content.** It never fetches surrounding Slack messages for context. Reports include up to 80 groups and, for local questions, the latest 12 traces. Feature totals cover the full available window. Failure percentages exclude skips and pending jobs. When Pi is disabled or unavailable, the bot returns a local summary. Questions have a separate limit of 1,500 characters, one per member every 15 seconds and 60 per workspace per hour.
+
+### Diagnostic retention
+
+SQLite records channel and thread keys, known site labels, listener decisions, step timings, outcomes and fixed reason codes. For example, a video trace can show the wait for the download worker, the transfer to Slack and a later deletion by reaction. Unknown sites use a generic label. The history excludes message bodies, full URLs, usernames, questions, answers, media, raw worker output and exception text.
+
+Queries exclude records exactly 24 hours after arrival. Startup and a once-per-minute cleanup remove expired rows even during idle periods. No older messages are backfilled. Separate bookkeeping keeps event IDs for 24 hours, member IDs for rate limits for one hour, and reply identifiers until deletion so ❌ still works later. The 24-hour window applies to this installation's diagnostics. Slack posts and data sent to DeepSeek have their own retention policies.
+
+The Compose stack disables Docker's separate container logs. Use `docker compose exec bot python -m bleau.status` for a read-only summary grouped by feature, outcome and reason, with last occurrence in UTC and count. Use `docker compose ps` for container state.
+
 ## Install the Slack app
 
 1. Open [Slack apps](https://api.slack.com/apps), choose **Create New App → From a manifest**, select the workspace and paste [slack-manifest.json](slack-manifest.json). For an existing app, update **App Manifest** and reinstall to grant changed scopes.
 2. Install the app to the workspace. Save the bot token (`xoxb-`) and create an app-level token (`xapp-`) with `connections:write` under **Basic Information**. See the [Slack Socket Mode guide](https://docs.slack.dev/tools/python-slack-sdk/socket-mode/).
-3. Create or confirm **#slaccbot-bleau-modifications** as an internal workspace channel. The bot joins visible public channels at startup, every hour and when created. Invite it to [private channels](https://docs.slack.dev/reference/scopes/groups.history/) and any [public channels](https://docs.slack.dev/reference/scopes/channels.history/) where automatic joining is restricted. Only channels the app has joined deliver messages.
-4. On the Linux host, use Docker Engine and Compose with support for isolated internal bridge networks and `!override`. Tested with Engine 29 and Compose 5. Copy `.env.example` to `.env` if absent. Set `SLACK_DOMAIN` to just the workspace subdomain. Startup checks the domain against Slack's response.
+3. Create **#slaccbot-bleau-modifications** and **#slaccbot-bleau-troubleshooting** as internal public channels. The bot joins visible public channels at startup, every hour and when created. Invite it to [private channels](https://docs.slack.dev/reference/scopes/groups.history/) and any [public channels](https://docs.slack.dev/reference/scopes/channels.history/) where automatic joining is restricted. Only channels the app has joined deliver messages.
+4. On the Linux host, use Docker Engine and Compose with support for isolated internal bridge networks and `!override`. Tested with Engine 29 and Compose 5. Copy `.env.example` to `.env` if absent. Set `SLACK_DOMAIN` to just the workspace subdomain. Startup checks the domain against Slack's response. Copy each channel ID from Slack's channel details into `MODIFICATIONS_CHANNEL_ID` and `TROUBLESHOOTING_CHANNEL_ID`. Keep the names above. Global reports require both the ID and name to match. Older installs with no modifications ID keep the original name check for PRs.
 5. From the project directory run the following commands. The prompts are hidden. Press Enter to skip the two optional proposal credentials.
 
 ```sh
 python3 scripts/set-secrets.py
 docker compose up -d --build
-docker compose logs --tail 30 bot
+docker compose exec bot python -m bleau.status
 ```
 
 The helper writes individual Compose secret files inside a private, Git-ignored `secrets/` directory. Keep that directory mode 0700. Files are readable by the unprivileged container UID via individual read-only mounts. Recreate the affected services after rotating credentials. The base stack runs all three listeners without Pi or GitHub.
@@ -45,7 +68,7 @@ The following extra permissions are reserved for future features. Granting a sco
 | `files:read` | Read files in conversations the app can access |
 | `pins:read`, `bookmarks:read` | Retrieve pins and channel bookmarks |
 
-## Enable change proposals
+## Enable Pi for change proposals and troubleshooting
 
 1. From [repository rulesets](https://github.com/robot-assisted-projects/slaccbot-bleau/settings/rules), import [owner-ruleset.json](owner-ruleset.json). Verify **Active**, target `main`, an empty bypass list, required code owner review and dismissal of stale approvals. Alternatively, run the following **once as a repository administrator** from a trusted checkout.
 
@@ -54,7 +77,7 @@ gh api --method POST repos/robot-assisted-projects/slaccbot-bleau/rulesets --inp
 ```
 
 2. Keep [CODEOWNERS](.github/CODEOWNERS) on `main` with only `* @fine-fiddle`. That account must retain write access. Other reviewers can comment or submit reviews, but only @fine-fiddle can satisfy the [required owner approval](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners). Mark the draft ready for review before approval. Admins can change repository settings.
-3. As **robot-assistant**, issue a fine-grained GitHub token restricted to this repository with **Contents** and **Pull requests** read/write, plus default metadata read. Do not grant administration or workflow permissions. Create a dedicated DeepSeek API key for Pi. Pi uses the [DeepSeek API](https://api-docs.deepseek.com/quick_start/pricing/) with high reasoning and defaults to `deepseek-flash`. This alias follows the current Flash release.
+3. As **robot-assistant**, issue a fine-grained GitHub token restricted to this repository with **Contents** and **Pull requests** read/write, plus default metadata read. Do not grant administration or workflow permissions. Create a dedicated DeepSeek API key for Pi. The Pi workers use the [DeepSeek API](https://api-docs.deepseek.com/quick_start/pricing/) and default to `deepseek-flash`. Proposals use high reasoning and troubleshooting requests use thinking off. This alias follows the current Flash release.
 4. Enter the two new secrets, skipping existing values. Start the combined stack.
 
 ```sh
@@ -62,10 +85,10 @@ python3 scripts/set-secrets.py
 docker compose -f compose.yaml -f compose.pi.yaml up -d --build --force-recreate
 ```
 
-To switch models later, set `PI_MODEL` in `.env` to another DeepSeek model ID supported by Pi, such as `deepseek-v4-pro`. Recreate just Pi to apply the change. Keep the API key in `secrets/model_key`.
+To switch models later, set `PI_MODEL` in `.env` to another DeepSeek model ID supported by Pi, such as `deepseek-v4-pro`. Recreate both Pi workers to apply the change. Keep the API key in `secrets/model_key`.
 
 ```sh
-docker compose -f compose.yaml -f compose.pi.yaml up -d --no-deps --force-recreate pi
+docker compose -f compose.yaml -f compose.pi.yaml up -d --no-deps --force-recreate pi support
 ```
 
 The bot checks the robot identity, owner file, owner access and [active rules on main](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) before asking Pi and again before publishing. It pauses if GitHub hides the bypass list, if the robot has an exception or if an unrecognized exception is present. The bot creates a fresh `bleau/` branch and a draft PR. It never approves, merges, restarts or deploys proposals. Requests are limited to 3,000 characters, one per member every five minutes and twelve per hour overall.
@@ -86,8 +109,8 @@ To revoke direct pushes, remove the deploy key exception and delete the maintena
 - [listeners.toml](listeners.toml) contains separate, initially empty `channels` and `users` exclusion lists for each listener. Use Slack IDs. Rebuild the bot after changes. The publisher list is a heuristic. Free articles can match, unknown publishers can be missed, and a snapshot may not exist.
 - Video sources include Instagram, YouTube, TikTok, Reddit, Vimeo, Dailymotion, Streamable, Twitch and Facebook. The media service accepts individual post URLs, uses yt-dlp with Node and FFmpeg, and checks the result with ffprobe. It considers the first item, prefers 720p, limits the final file to 80 MiB and times out yt-dlp after 180 seconds. Private, blocked, unsupported or oversized media can be skipped. No site cookies are stored.
 - Downloads and partial files are cleaned up in a temporary directory on success or failure. Only the bytes enter the Slack process. There is no persistent media volume. Linux [tmpfs may use swap](https://docs.docker.com/engine/storage/tmpfs/). SQLite retains reply identifiers for deletion, event IDs for 24 hours and recent request timestamps for rate limiting. Work queues are bounded and in memory, so overload or restart can drop work.
-- The media and Pi workers run as non-root with separate internal networks, read-only roots, resource limits and temporary scratch space. The media proxy accepts only HTTPS tunnels to public IPv4 addresses. Pi's proxy restricts connections to the DeepSeek API. Neither worker has production secrets, a Docker socket or a mounted checkout. Pi gets only its model key.
-- [Pi](https://pi.dev/) runs in print mode with tools, MCP, extensions, skills and session persistence disabled. It returns file contents as JSON. The bot checks paths, size and syntax without executing proposed code. Only Python in `bleau/` and `tests/`, this README and `listeners.toml` can change. Review the complete diff, including tests and any changes to the bot's own checks. Containers share the host kernel. Use a disposable VM for higher-risk reviews.
+- The media and Pi workers run as non-root with separate internal networks, read-only roots, resource limits and temporary scratch space. The media proxy accepts only HTTPS tunnels to public IPv4 addresses. Pi's proxy restricts connections to the DeepSeek API. No worker has Slack or GitHub credentials, a Docker socket or a mounted checkout. Each Pi worker gets only its model key.
+- [Pi](https://pi.dev/) runs in print mode with tools, MCP, extensions, skills and session persistence disabled. The proposal worker returns file contents as JSON. The bot checks paths, size and syntax without executing proposed code. Only Python in `bleau/` and `tests/`, this README and `listeners.toml` can change. Review the complete diff, including tests and any changes to the bot's own checks. Containers share the host kernel. Use a disposable VM for higher-risk reviews.
 
 ## Development
 

@@ -10,14 +10,18 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 
-def run(args, timeout, *, stdin=None, env=None):
+class Rejected(Exception):
+    """A fixed reason code only. Never include worker output."""
+
+
+def run(args, timeout, *, stdin=None, env=None, stderr=subprocess.DEVNULL):
     # Kill the whole process group on timeout, including ffmpeg/JS children.
     with subprocess.Popen(
         args,
         start_new_session=True,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr,
         env=env,
     ) as process:
         try:
@@ -40,6 +44,10 @@ def serve(handler, content_type):
         def log_message(self, *args):
             pass  # Never log URLs, prompts, or request bodies.
 
+        def do_GET(self):
+            self.send_response(204 if self.path == "/health" else 404)
+            self.end_headers()
+
         def do_POST(self):
             size = int(self.headers.get("Content-Length", "0"))
             if self.path != "/" or not 0 < size <= 512_000:
@@ -57,6 +65,10 @@ def serve(handler, content_type):
                     self.send_header("Content-Length", str(len(result)))
                     self.end_headers()
                     self.wfile.write(result)
+            except Rejected as exc:
+                self.send_response(204)
+                self.send_header("X-Bleau-Reason", str(exc))
+                self.end_headers()
             except Exception as exc:
                 print("Worker failed:", type(exc).__name__, file=sys.stderr)
                 self.send_error(502)

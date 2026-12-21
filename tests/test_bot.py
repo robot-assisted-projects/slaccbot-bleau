@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from bleau.bot import MODIFICATIONS, Bot
+from bleau.bot import Bot
+from bleau.channels import MODIFICATIONS
 from bleau.replies import HINT
 from bleau.state import State
 
@@ -15,7 +16,7 @@ class Synchronous:
         return True
 
 
-class BotTest(unittest.TestCase):
+class BotFixture(unittest.TestCase):
     def setUp(self):
         self.client = Mock()
         self.client.chat_postMessage.return_value = {"ts": "reply"}
@@ -32,6 +33,7 @@ class BotTest(unittest.TestCase):
             self.client, self.state, self.settings, "team", "BOT", self.github
         )
         self.bot.quick = self.bot.media = self.bot.proposals = Synchronous()
+        self.bot.support.queue = Synchronous()
 
     def send(self, text, event_id="event", **extra):
         event = dict(
@@ -44,6 +46,8 @@ class BotTest(unittest.TestCase):
         )
         self.bot.handle(dict(event=event | extra, team_id="team", event_id=event_id))
 
+
+class BotTest(BotFixture):
     def test_slack_threads_and_retries(self):
         for _ in range(2):
             self.send(
@@ -195,6 +199,10 @@ class BotTest(unittest.TestCase):
             "channel": {"name": "slaccbot_bleau"}
         }
         self.send("<@BOT> change", "wrong")
+        self.assertIn(
+            "automatic summary", self.client.chat_postMessage.call_args.kwargs["text"]
+        )
+        self.client.chat_postMessage.reset_mock()
         self.client.conversations_info.return_value = {
             "channel": {"name": MODIFICATIONS, "is_ext_shared": True}
         }

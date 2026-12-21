@@ -5,11 +5,13 @@ import json
 import os
 import re
 import ssl
+import subprocess
+import tempfile
 from urllib.parse import urljoin
 
 from bleau.links import parse, video_site
 
-from .http_worker import run, serve
+from .http_worker import Rejected, run, serve
 
 MAX_BYTES = 80 * 1024 * 1024
 
@@ -71,13 +73,47 @@ def has_video(path):
     )
 
 
+def failure_reason(errors):
+    errors.seek(0)
+    text = errors.read(16384).lower()
+    for code, clues in (
+        ("rate_limited", (b"http error 429", b"too many requests")),
+        (
+            "login_required",
+            (b"login required", b"log in to", b"sign in to", b"login is required"),
+        ),
+        ("access_denied", (b"http error 403", b"http error 401")),
+        ("timeout", (b"timed out", b"timeout error")),
+        ("too_large", (b"larger than max-filesize", b"larger than maximum")),
+        (
+            "no_video",
+            (
+                b"no video formats",
+                b"does not contain video",
+                b"no video could be found",
+            ),
+        ),
+        ("format_unavailable", (b"requested format is not available",)),
+    ):
+        if any(clue in text for clue in clues):
+            return code
+    return "download_failed"
+
+
 def download(data, tmp):
+    try:
+        return _download(data, tmp)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        raise Rejected("timeout") from None
+
+
+def _download(data, tmp):
     url = parse(data["url"])
     if not url or url.scheme != "https" or not (site := video_site(url)):
         return None
     target = reddit_post(url) if site == "reddit" else url.geturl()
     if not target:
-        return None
+        raise Rejected("reddit_resolution_failed")
     # Restrict Reddit to its native extractor, so text/image/external posts stop here.
     extractors = "Reddit" if site == "reddit" else "default,-generic"
     args = [
@@ -120,24 +156,27 @@ def download(data, tmp):
         "--",
         target,
     ]
-    try:
-        run(
-            args,
-            180,
-            env={"HOME": str(tmp), "TMPDIR": str(tmp), "PATH": os.environ["PATH"]},
-        )
-    except RuntimeError:
-        # Includes posts without video, private posts and unavailable formats.
-        return None
+    # Unlinked tmpfs file. Only a fixed code can leave the container.
+    with tempfile.TemporaryFile(dir=tmp) as errors:
+        try:
+            run(
+                args,
+                180,
+                stderr=errors,
+                env={"HOME": str(tmp), "TMPDIR": str(tmp), "PATH": os.environ["PATH"]},
+            )
+        except RuntimeError:
+            raise Rejected(failure_reason(errors)) from None
     path = tmp / "clip.mp4"
-    if (
-        path.is_symlink()
-        or not path.is_file()
-        or not 0 < path.stat().st_size <= MAX_BYTES
-    ):
-        return None
-    if has_video(path):
-        return path.read_bytes()
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        raise Rejected("no_output")
+    if path.stat().st_size > MAX_BYTES:
+        raise Rejected("too_large")
+    try:
+        if has_video(path):
+            return path.read_bytes()
+    except (RuntimeError, ValueError, KeyError):
+        raise Rejected("validation_failed") from None
     return None
 
 
