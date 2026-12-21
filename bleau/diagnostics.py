@@ -9,7 +9,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS diagnostics (
     id INTEGER PRIMARY KEY AUTOINCREMENT, created REAL, channel TEXT, thread TEXT,
     public INTEGER, feature TEXT, site TEXT, steps TEXT, outcome TEXT, reason TEXT,
-    reply_id TEXT
+    reply_id TEXT, metrics TEXT
 );
 CREATE INDEX IF NOT EXISTS diagnostic_age ON diagnostics(created);
 CREATE INDEX IF NOT EXISTS diagnostic_scope ON diagnostics(channel,thread,created);
@@ -31,17 +31,33 @@ class Trace:
         self.key = key
         self.started = started
         self.steps = {"received": 0}
+        self.metrics = {}
 
     @property
     def stage(self):
         return next(reversed(self.steps))
 
+    def progress(self):
+        """Checkpoint large transfers without moving the start of the stage."""
+        with self.history.lock, self.history.db:
+            self.history.db.execute(
+                "UPDATE diagnostics SET metrics=? WHERE id=? AND outcome='pending'",
+                (json.dumps(self.metrics), self.key),
+            )
+
     def step(self, stage, outcome="pending", reason=None, *, reply_id=None):
         self.steps[stage] = max(0, round(1000 * (time.time() - self.started)))
         with self.history.lock, self.history.db:
             self.history.db.execute(
-                "UPDATE diagnostics SET steps=?, outcome=?, reason=?, reply_id=? WHERE id=?",
-                (json.dumps(self.steps), outcome, reason, reply_id, self.key),
+                "UPDATE diagnostics SET steps=?, outcome=?, reason=?, reply_id=?, metrics=? WHERE id=?",
+                (
+                    json.dumps(self.steps),
+                    outcome,
+                    reason,
+                    reply_id,
+                    json.dumps(self.metrics) if self.metrics else None,
+                    self.key,
+                ),
             )
 
 
@@ -63,6 +79,10 @@ class History:
         self.lock = lock
         db.executescript(SCHEMA)
         with db:
+            if "metrics" not in {
+                row[1] for row in db.execute("PRAGMA table_info(diagnostics)")
+            }:
+                db.execute("ALTER TABLE diagnostics ADD COLUMN metrics TEXT")
             db.execute(
                 "UPDATE diagnostics SET outcome='failed', reason='interrupted' "
                 "WHERE outcome='pending'"
@@ -72,7 +92,8 @@ class History:
         now = time.time()
         with self.lock, self.db:
             key = self.db.execute(
-                "INSERT INTO diagnostics VALUES (NULL,?,?,?,?,?,?,?,'pending',NULL,NULL)",
+                "INSERT INTO diagnostics (created,channel,thread,public,feature,site,steps,outcome) "
+                "VALUES (?,?,?,?,?,?,?,'pending')",
                 (
                     now,
                     context.channel,
@@ -121,21 +142,41 @@ class History:
         params.append(now - DAY)
         with self.lock:
             grouped = self.db.execute(
-                f"""SELECT feature,site,outcome,reason,count(*),sum(created>?),max(created)
+                f"""SELECT feature,site,outcome,reason,count(*),sum(created>?),max(created),
+                           json_extract(metrics,'$.failed_stage') AS failed_stage,
+                           json_extract(metrics,'$.http_status') AS http_status,
+                           avg(json_extract(steps,'$.uploading') - json_extract(steps,'$.downloading')),
+                           avg(json_extract(steps,'$.stopped') - json_extract(steps,'$.uploading')),
+                           avg(json_extract(metrics,'$.file_bytes')), avg(json_extract(metrics,'$.sent_bytes'))
                     FROM diagnostics WHERE {where}
-                    GROUP BY feature,site,outcome,reason ORDER BY count(*) DESC""",
+                    GROUP BY feature,site,outcome,reason,failed_stage,http_status ORDER BY count(*) DESC""",
                 [now - 3600, *params],
             ).fetchall()
             recent = []
             if scope != "public workspace":
                 recent = self.db.execute(
-                    f"""SELECT created,feature,site,outcome,reason,steps
+                    f"""SELECT created,feature,site,outcome,reason,steps,metrics
                         FROM diagnostics WHERE {where} ORDER BY id DESC LIMIT 12""",
                     params,
                 ).fetchall()
 
-        rows = [
-            dict(
+        rows = []
+        for (
+            feature,
+            site,
+            outcome,
+            reason,
+            count,
+            hour,
+            last,
+            stage,
+            status,
+            download,
+            upload,
+            size,
+            sent,
+        ) in grouped:
+            row = dict(
                 feature=feature,
                 site=site,
                 outcome=outcome,
@@ -144,8 +185,18 @@ class History:
                 last_hour=hour,
                 latest_minutes_ago=int((now - last) / 60),
             )
-            for feature, site, outcome, reason, count, hour, last in grouped
-        ]
+            if upload is not None and outcome == "failed":
+                row.update(
+                    failed_stage=stage,
+                    http_status=status,
+                    mean_download_seconds=round(download / 1000, 1)
+                    if download is not None
+                    else None,
+                    mean_upload_seconds=round(upload / 1000, 1),
+                    mean_file_mib=round(size / 2**20, 1) if size is not None else None,
+                    mean_sent_mib=round(sent / 2**20, 1) if sent is not None else None,
+                )
+            rows.append(row)
         features = sorted({row["feature"] for row in rows})
         report = {
             "scope": scope,
@@ -165,7 +216,8 @@ class History:
                     outcome=outcome,
                     reason=reason,
                     steps_ms=json.loads(steps),
+                    **json.loads(metrics or "{}"),
                 )
-                for created, feature, site, outcome, reason, steps in recent
+                for created, feature, site, outcome, reason, steps, metrics in recent
             ]
         return report

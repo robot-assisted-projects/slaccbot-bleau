@@ -23,7 +23,17 @@ class BotFixture(unittest.TestCase):
         self.client.conversations_info.return_value = {
             "channel": {"name": MODIFICATIONS}
         }
-        self.client.files_upload_v2.return_value = {"files": [{"id": "F1"}]}
+        self.client.files_getUploadURLExternal.return_value = {
+            "file_id": "F1",
+            "upload_url": "https://files.slack.com/upload/v1/private",
+        }
+        self.client.files_completeUploadExternal.return_value = {
+            "files": [{"id": "F1"}]
+        }
+        self.connection = self.enterContext(
+            patch("bleau.uploads.http.client.HTTPSConnection")
+        ).return_value
+        self.connection.getresponse.return_value.__enter__.return_value.status = 200
         self.github = Mock()
         self.github.draft.return_value = "https://github.com/example/a/pull/7"
         self.settings = tomllib.loads(Path("listeners.toml").read_text())
@@ -90,13 +100,15 @@ class BotTest(BotFixture):
             "https://nytimes.com/a https://x.com/a https://youtu.be/test", thread_ts="t"
         )
         self.client.chat_postMessage.assert_not_called()
-        self.client.files_upload_v2.assert_called_once_with(
-            channel="C",
+        self.client.files_getUploadURLExternal.assert_called_once_with(
+            filename="video.mp4", length=3
+        )
+        self.connection.send.assert_called_once_with(b"mp4")
+        self.client.files_completeUploadExternal.assert_called_once_with(
+            channel_id="C",
             thread_ts="t",
             initial_comment=HINT,
-            file=b"mp4",
-            filename="video.mp4",
-            title="Video",
+            files=[{"id": "F1", "title": "Video"}],
         )
         self.settings["video"]["users"] = ["user"]
         self.send("https://youtu.be/test", "again")
@@ -122,7 +134,7 @@ class BotTest(BotFixture):
         ):
             self.send("https://" + link, str(n))
             fetch.assert_called_with("https://" + link)
-        self.client.files_upload_v2.assert_not_called()
+        self.client.files_getUploadURLExternal.assert_not_called()
 
     def test_delete_hint_uses_real_emoji(self):
         self.assertIn("❌", HINT)

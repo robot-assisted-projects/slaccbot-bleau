@@ -3,6 +3,7 @@
 from slack_sdk.errors import SlackApiError
 
 from .services import MediaFailure, fetch_video
+from .uploads import upload
 
 HINT = "react with ❌ to delete this reply"
 
@@ -35,15 +36,8 @@ class Replies:
         media = fetch_video(url)
         if not media:
             raise MediaFailure("no_video")
-        trace.step("uploading")
-        uploaded = self.client.files_upload_v2(
-            channel=channel,
-            thread_ts=thread,
-            initial_comment=HINT,
-            file=media,
-            filename="video.mp4",
-            title="Video",
-        )["files"][0]
+        uploaded = upload(self.client, media, channel, thread, HINT, trace)
+        trace.step("shared")
         # Completion may return only a file ID, with shares appearing later.
         shares = uploaded.get("shares") or {}
         entries = [e for group in shares.values() for e in group.get(channel, [])]

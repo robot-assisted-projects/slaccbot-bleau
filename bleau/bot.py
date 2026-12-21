@@ -12,6 +12,7 @@ from .listeners import decisions
 from .replies import Replies, post
 from .services import MediaFailure
 from .troubleshoot import Troubleshooter
+from .uploads import UploadFailed
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +159,9 @@ class Bot:
         send = self.replies.video if decision.upload else self.replies.link
         try:
             reply_id = send(context.channel, context.thread, decision.target, trace)
+        except UploadFailed as exc:
+            trace.metrics["failed_stage"] = trace.stage
+            trace.step("stopped", "failed", str(exc))
         except MediaFailure as exc:
             outcome = (
                 "skipped"
@@ -169,7 +173,7 @@ class Bot:
             reason = {
                 "posting": "reply_failed",
                 "downloading": "media_worker_failed",
-                "uploading": "upload_failed",
+                "shared": "reply_tracking_failed",
             }.get(trace.stage, "listener_failed")
             trace.step("stopped", "failed", reason)
             raise

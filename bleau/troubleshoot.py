@@ -4,6 +4,7 @@ import html
 import re
 
 from . import services
+from .diagnosis import describe_upload
 from .links import LINK, parse
 from .listeners import site_label
 
@@ -16,7 +17,10 @@ post URL (YouTube, Instagram, TikTok, native Reddit video, Vimeo, Dailymotion,
 Streamable, Twitch clips/videos, Facebook). No generic websites or playlists.
 One media worker runs yt-dlp for at most 180s, no cookies or login, excludes
 live/upcoming, prefers 720p, requires MP4 <=80 MiB and a real video stream via
-ffprobe. Temporary files disappear after transfer. Bot uploads to the thread.
+ffprobe. Temporary files disappear after transfer. Bot requests an upload URL,
+sends the file in chunks (300s total for sending, up to 90s per chunk), waits
+for a receipt, then shares in the thread. During transfer, sent_bytes is a
+lower bound updated every 4 MiB. No automatic repost after a failed upload.
 no_output means no usable file, possibly filtered or over limit, not a known cause.
 React with :x: to remove a recorded listener reply. Mentions ask for help, except
 in #slaccbot-bleau-modifications where they ask Pi for a public draft PR needing
@@ -59,6 +63,9 @@ def fallback(report):
         lines.append(
             details.replace("_", " ") + (f" ({row['count']})" if "count" in row else "")
         )
+    failures = [row for row in report["groups"] if "diagnosis" in row]
+    if failures:
+        lines.append(min(failures, key=lambda r: r["latest_minutes_ago"])["diagnosis"])
     for name, check in report.get("worker_checks", {}).items():
         lines.append(f"{name} worker — {check}")
     if scope == "channel":
@@ -105,6 +112,13 @@ class Troubleshooter:
         respond(self.client, channel, thread, msg)
 
     def answer(self, context, question, report):
+        diagnoses = {}
+        for row in report["groups"]:
+            if "mean_upload_seconds" in row:
+                key = f"UPLOAD_{len(diagnoses) + 1}"
+                row["answer_key"] = key
+                row["diagnosis"] = describe_upload(row)
+                diagnoses[key] = row["diagnosis"]
         if not self.use_pi:
             return fallback(report)
         try:
@@ -116,7 +130,10 @@ class Troubleshooter:
                     "evidence": report,
                 }
             )
-            if reply and len(reply) <= 2500:
+            # Pi can select a prepared explanation from this scoped report only.
+            if reply in diagnoses:
+                return diagnoses[reply]
+            if reply and len(reply) <= 2500 and not reply.startswith("UPLOAD_"):
                 return reply
             reason = "invalid_model_answer"
         except Exception:

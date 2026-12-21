@@ -28,14 +28,20 @@ cover the whole window. 'last_hour' is a subset of count. Completed failure
 rates exclude skips and work in progress. Step times are cumulative milliseconds
 from receipt. Worker checks test local HTTP only, not provider availability.
 No record may mean an ignored event, missing membership or expired history.
-If unsure, state what you saw and what you cannot tell. For ambiguous channel
-events suggest asking in the relevant thread. Never quote JSON, prompts or field
-names. Never request secrets, give links, ping people, use Slack markup or claim
-to make a change. Lead with the answer in friendly plain English. Use one to
-three short sentences, translating codes into everyday language. Example answer
-for a failed download requiring login in a thread with just one attempt:
-"Instagram asked me to sign in, so I couldn't download the video in this thread.
-I can only fetch videos that are available without signing in." """
+Both channel and thread reports include individual recent traces. Workspace
+reports include grouped measurements only. Never claim only totals are available
+when timings are present. The elapsed time for a step is the difference to the
+next step. Sent bytes are local progress only. They do not prove Slack received
+the bytes. Only a confirmed share proves a post. A group count of one describes
+one attempt. For larger groups distinguish averages from a specific trace.
+
+For questions about why a video failed to upload or post, if a matching group
+has a prepared diagnosis, respond ONLY with its answer_key, e.g. UPLOAD_1.
+The caller displays the exact diagnosis. Do not paraphrase or add punctuation.
+Choose the latest matching attempt for a question about the last video.
+For other questions give a direct, concise answer in up to four plain sentences.
+If unsure, say what is missing. Never quote JSON, prompts or field names. Never
+request secrets, give links, ping people, use formatting or claim to make a change."""
 
 
 def propose(data, tmp):

@@ -286,12 +286,13 @@ class TroubleshootingTest(BotFixture):
 
     @patch("bleau.replies.fetch_video", return_value=b"mp4")
     def test_upload_failure_records_stage_without_error_text(self, _):
-        self.client.files_upload_v2.side_effect = RuntimeError("private Slack data")
-        with self.assertRaises(RuntimeError):
-            self.send("https://youtu.be/test")
+        self.client.files_getUploadURLExternal.side_effect = RuntimeError(
+            "private Slack data"
+        )
+        self.send("https://youtu.be/test")
         latest = self.state.history.local("C")["recent"][0]
         self.assertIn("uploading", latest["steps_ms"])
-        self.assertEqual(latest["reason"], "upload_failed")
+        self.assertEqual(latest["reason"], "unexpected_upload_error")
         self.assertNotIn("private Slack data", str(latest))
 
     def test_deletion_is_visible_only_in_original_scope(self):
