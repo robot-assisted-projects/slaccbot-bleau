@@ -1,13 +1,20 @@
 import json
 import tomllib
 import unittest
+from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bleau.bot import Bot
 from bleau.channels import MODIFICATIONS
 from bleau.replies import HINT
+from bleau.services import MediaFailure, VideoStream
 from bleau.state import State
+
+
+def video_stream(data):
+    return nullcontext(VideoStream(len(data), BytesIO(data)))
 
 
 class Synchronous:
@@ -89,7 +96,7 @@ class BotTest(BotFixture):
         )
         self.assertFalse(self.client.mock_calls)
 
-    @patch("bleau.replies.fetch_video", return_value=b"mp4")
+    @patch("bleau.replies.fetch_video", return_value=video_stream(b"mp4"))
     def test_denylist_is_independent(self, fetch):
         for config in self.settings.values():
             self.assertEqual(config["channels"], [])
@@ -114,7 +121,7 @@ class BotTest(BotFixture):
         self.send("https://youtu.be/test", "again")
         fetch.assert_called_once()
 
-    @patch("bleau.replies.fetch_video", return_value=None)
+    @patch("bleau.replies.fetch_video", side_effect=MediaFailure("no_video"))
     def test_video_candidates(self, fetch):
         for n, link in enumerate(
             [

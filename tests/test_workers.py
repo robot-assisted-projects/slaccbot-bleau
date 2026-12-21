@@ -55,7 +55,9 @@ class WorkersTest(unittest.TestCase):
                 streams = []
                 self.assertIsNone(media.download(data, Path(tmp)))
                 streams = [{"codec_type": "video", "height": 100, "width": 80}]
-                self.assertEqual(media.download(data, Path(tmp)), b"video")
+                self.assertEqual(
+                    media.download(data, Path(tmp)), Path(tmp) / "clip.mp4"
+                )
 
     def test_pi_receives_no_tools_or_production_secrets(self):
         with (
@@ -108,7 +110,9 @@ class WorkersTest(unittest.TestCase):
     def test_worker_header_is_allowlisted(self, connection):
         from bleau.services import MediaFailure, fetch_video
 
-        response = connection.return_value.getresponse.return_value
+        response = (
+            connection.return_value.getresponse.return_value.__enter__.return_value
+        )
         response.status = 204
         for value, reason in [
             ("timeout", "timeout"),
@@ -116,7 +120,8 @@ class WorkersTest(unittest.TestCase):
         ]:
             response.getheader.return_value = value
             with self.assertRaises(MediaFailure) as captured:
-                fetch_video("https://youtu.be/valid")
+                with fetch_video("https://youtu.be/valid"):
+                    self.fail("expected rejection before streaming")
             self.assertEqual(captured.exception.reason, reason)
         connection.return_value.close.assert_called()
 

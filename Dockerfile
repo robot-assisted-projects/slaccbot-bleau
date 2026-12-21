@@ -20,11 +20,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 COPY requirements-media.txt .
 RUN pip install --no-cache-dir -r requirements-media.txt
 COPY workers/media.py workers/http_worker.py workers/
-COPY bleau/links.py bleau/
+COPY bleau/links.py bleau/media_limits.py bleau/
 USER 10001:10001
 CMD ["python", "-m", "workers.media"]
 
 FROM base AS proxy
+COPY bleau/media_limits.py bleau/
 COPY workers/proxy.py ./
 USER 10001:10001
 CMD ["python", "proxy.py"]

@@ -2,6 +2,17 @@
 
 import http.client
 import json
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import BinaryIO
+
+from .media_limits import MAX_BYTES, WORKER_TIMEOUT
+
+
+@dataclass(frozen=True)
+class VideoStream:
+    size: int
+    body: BinaryIO
 
 
 class MediaFailure(Exception):
@@ -37,16 +48,23 @@ def probe(host):
         client.close()
 
 
-def request_worker(host, data, limit, timeout=240):
+@contextmanager
+def worker_response(host, data, timeout):
     client = http.client.HTTPConnection(host, 8080, timeout=timeout)
     try:
         client.request(
             "POST", "/", json.dumps(data).encode(), {"Content-Type": "application/json"}
         )
-        response = client.getresponse()
+        with client.getresponse() as response:
+            yield response
+    finally:
+        client.close()
+
+
+def request_worker(host, data, limit, timeout=240):
+    """Small, bounded Pi responses only."""
+    with worker_response(host, data, timeout) as response:
         if response.status == 204:
-            if host == "media" and (code := response.getheader("X-Bleau-Reason")):
-                raise MediaFailure(code)
             return None
         if (
             response.status != 200
@@ -54,12 +72,29 @@ def request_worker(host, data, limit, timeout=240):
         ):
             raise RuntimeError("invalid worker response")
         return response.read()
-    finally:
-        client.close()
 
 
+@contextmanager
 def fetch_video(url):
-    return request_worker("media", {"url": url}, 80 * 1024 * 1024)
+    """Expose the validated MP4 while keeping its worker connection open."""
+    with worker_response("media", {"url": url}, WORKER_TIMEOUT) as response:
+        if response.status == 204:
+            raise MediaFailure(response.getheader("X-Bleau-Reason") or "no_video")
+        if (
+            response.status != 200
+            or response.getheader("Transfer-Encoding")
+            or response.getheader("Content-Type") != "video/mp4"
+        ):
+            raise RuntimeError("invalid media response")
+        declared = response.getheader("Content-Length", "")
+        if not declared.isascii() or not declared.isdigit():
+            raise RuntimeError("invalid media length")
+        size = int(declared)
+        if size == 0:
+            raise RuntimeError("empty media response")
+        if size > MAX_BYTES:
+            raise MediaFailure("too_large")
+        yield VideoStream(size, response)
 
 
 def ask_pi(request, sources):

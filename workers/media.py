@@ -10,10 +10,9 @@ import tempfile
 from urllib.parse import urljoin
 
 from bleau.links import parse, video_site
+from bleau.media_limits import CHUNK, DOWNLOAD_LIMIT, MAX_BYTES, STREAM_WRITE_TIMEOUT
 
 from .http_worker import Rejected, run, serve
-
-MAX_BYTES = 80 * 1024 * 1024
 
 
 def reddit_post(url):
@@ -161,7 +160,7 @@ def _download(data, tmp):
         try:
             run(
                 args,
-                180,
+                DOWNLOAD_LIMIT,
                 stderr=errors,
                 env={"HOME": str(tmp), "TMPDIR": str(tmp), "PATH": os.environ["PATH"]},
             )
@@ -174,11 +173,11 @@ def _download(data, tmp):
         raise Rejected("too_large")
     try:
         if has_video(path):
-            return path.read_bytes()
+            return path
     except (RuntimeError, ValueError, KeyError):
         raise Rejected("validation_failed") from None
     return None
 
 
 if __name__ == "__main__":
-    serve(download, "video/mp4")
+    serve(download, "video/mp4", chunk_size=CHUNK, write_timeout=STREAM_WRITE_TIMEOUT)

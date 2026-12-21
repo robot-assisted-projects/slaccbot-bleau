@@ -7,18 +7,19 @@ from . import services
 from .diagnosis import describe_upload
 from .links import LINK, parse
 from .listeners import site_label
+from .media_limits import DOWNLOAD_LIMIT, IDLE_LIMIT, MAX_BYTES, TRANSFER_LIMIT
 
-FLOW = """Human channel messages only. Ignore bots, edits, retries and DMs.
+FLOW = f"""Human channel messages only. Ignore bots, edits, retries and DMs.
 Ordinary links are deduplicated. Each listener has its own channel and user exclusions.
 Archive checks the configured publisher list and a nonempty path, not actual paywall
 status. Replies with archive.is/newest, removes query and fragment, never submits.
 Twitter or X domains become xnotme.com. Video requires a supported individual
 post URL (YouTube, Instagram, TikTok, native Reddit video, Vimeo, Dailymotion,
 Streamable, Twitch clips/videos, Facebook). No generic websites or playlists.
-One media worker runs yt-dlp for at most 180s, no cookies or login, excludes
-live/upcoming, prefers 720p, requires MP4 <=80 MiB and a real video stream via
+One media worker runs yt-dlp for at most {DOWNLOAD_LIMIT}s, no cookies or login, excludes
+live/upcoming, prefers 720p, requires MP4 <={MAX_BYTES // 1_000_000} MB ({MAX_BYTES:,} bytes) and a real video stream via
 ffprobe. Temporary files disappear after transfer. Bot requests an upload URL,
-sends the file in chunks (300s total for sending, up to 90s per chunk), waits
+streams the file in chunks ({TRANSFER_LIMIT}s total for sending, up to {IDLE_LIMIT}s per chunk), waits
 for a receipt, then shares in the thread. During transfer, sent_bytes is a
 lower bound updated every 4 MiB. No automatic repost after a failed upload.
 no_output means no usable file, possibly filtered or over limit, not a known cause.

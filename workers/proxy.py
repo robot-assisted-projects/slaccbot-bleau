@@ -6,6 +6,8 @@ import os
 import re
 import socket
 
+from bleau.media_limits import DOWNLOAD_LIMIT
+
 
 def public(address):
     ip = ipaddress.IPv4Address(address)
@@ -23,7 +25,8 @@ async def relay(reader, writer):
 async def connect(reader, writer):
     upstream = None
     try:
-        async with asyncio.timeout(210):
+        allowed = os.getenv("ONLY_HOST")
+        async with asyncio.timeout(210 if allowed else DOWNLOAD_LIMIT + 30):
             request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 8)
             match = re.fullmatch(
                 rb"CONNECT ([a-zA-Z0-9.-]{1,253}):443 HTTP/1\.[01]",
@@ -32,7 +35,6 @@ async def connect(reader, writer):
             if not match:
                 return
             host = match[1].decode().lower()
-            allowed = os.getenv("ONLY_HOST")
             if allowed and host != allowed:
                 return
             addresses = await asyncio.get_running_loop().getaddrinfo(

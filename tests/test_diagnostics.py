@@ -10,7 +10,7 @@ from bleau.diagnostics import DAY, Context
 from bleau.services import MediaFailure
 from bleau.state import State
 from bleau.status import summary
-from tests.test_bot import BotFixture
+from tests.test_bot import BotFixture, video_stream
 
 
 class RetentionTest(unittest.TestCase):
@@ -284,7 +284,7 @@ class TroubleshootingTest(BotFixture):
         for value in ("secret", "foo", "user", "path", "https"):
             self.assertNotIn(value, str(rows))
 
-    @patch("bleau.replies.fetch_video", return_value=b"mp4")
+    @patch("bleau.replies.fetch_video", return_value=video_stream(b"mp4"))
     def test_upload_failure_records_stage_without_error_text(self, _):
         self.client.files_getUploadURLExternal.side_effect = RuntimeError(
             "private Slack data"

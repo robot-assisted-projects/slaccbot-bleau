@@ -9,9 +9,9 @@ from urllib.parse import urlsplit
 
 from slack_sdk.errors import SlackApiError
 
-CHUNK = 256 * 1024
-TRANSFER_LIMIT = 300
-IDLE_LIMIT = 90
+from .media_limits import CHUNK, IDLE_LIMIT, TRANSFER_LIMIT
+from .services import VideoStream
+
 SLACK_ERRORS = {
     "access_denied",
     "accesslimited",
@@ -81,7 +81,7 @@ def classify(exc, metrics):
     return "unexpected_upload_error"
 
 
-def transfer(url, media, trace):
+def transfer(url, media: VideoStream, trace):
     # Send only the bytes to Slack's file host, never a bot token or redirects.
     target = urlsplit(url)
     if (
@@ -95,18 +95,23 @@ def transfer(url, media, trace):
     try:
         conn.putrequest("POST", path)
         conn.putheader("Content-Type", "application/octet-stream")
-        conn.putheader("Content-Length", str(len(media)))
+        conn.putheader("Content-Length", str(media.size))
         conn.endheaders()
         trace.step("transferring")
         # urllib's single sendall can time out after 90s even while making progress.
         deadline = time.monotonic() + TRANSFER_LIMIT
-        data = memoryview(media)
-        for offset in range(0, len(data), CHUNK):
+        for offset in range(0, media.size, CHUNK):
+            expected = min(CHUNK, media.size - offset)
+            try:
+                chunk = media.body.read(expected)
+            except (OSError, http.client.HTTPException):
+                raise UploadFailed("media_stream_failed") from None
+            if len(chunk) != expected:
+                raise UploadFailed("media_stream_failed")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise UploadFailed("transfer_deadline")
             conn.sock.settimeout(min(remaining, IDLE_LIMIT))
-            chunk = data[offset : offset + CHUNK]
             try:
                 conn.send(chunk)
             except TimeoutError:
@@ -126,12 +131,12 @@ def transfer(url, media, trace):
         conn.close()
 
 
-def upload(client, media, channel, thread, hint, trace):
-    trace.metrics.update(file_bytes=len(media), sent_bytes=0)
+def upload(client, media: VideoStream, channel, thread, hint, trace):
+    trace.metrics.update(file_bytes=media.size, sent_bytes=0)
     trace.step("uploading")
     try:
         ticket = client.files_getUploadURLExternal(
-            filename="video.mp4", length=len(media)
+            filename="video.mp4", length=media.size
         )
         trace.step("connecting")
         transfer(ticket["upload_url"], media, trace)

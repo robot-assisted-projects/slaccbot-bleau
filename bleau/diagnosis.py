@@ -1,6 +1,6 @@
 """Translate scoped upload evidence into plain language, also when Pi is offline."""
 
-from .uploads import IDLE_LIMIT, TRANSFER_LIMIT
+from .media_limits import IDLE_LIMIT, TRANSFER_LIMIT
 
 STAGES = {
     "uploading": "asking Slack for an upload URL",
@@ -15,6 +15,7 @@ CAUSES = {
     "dns_failed": "The server couldn’t look up Slack’s network address.",
     "tls_failed": "The secure connection to Slack failed.",
     "connection_failed": "The network connection failed.",
+    "media_stream_failed": "The media worker’s stream stopped before I received the entire file.",
     "invalid_upload_endpoint": "Slack returned an unexpected upload address, so I stopped.",
     "unexpected_upload_error": "I couldn’t classify the upload error.",
     "reply_tracking_failed": "Slack confirmed the post, but I couldn’t save its deletion record.",

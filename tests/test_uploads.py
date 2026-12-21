@@ -11,14 +11,17 @@ from slack_sdk.web.slack_response import SlackResponse
 from bleau.diagnosis import describe_upload
 from bleau.state import State
 from bleau.uploads import CHUNK, TRANSFER_LIMIT
-from tests.test_bot import BotFixture
+from tests.test_bot import BotFixture, video_stream
 
 
 class UploadTest(BotFixture):
     def setUp(self):
         super().setUp()
         self.fetch = self.enterContext(
-            patch("bleau.replies.fetch_video", return_value=b"x" * (CHUNK + 10))
+            patch(
+                "bleau.replies.fetch_video",
+                return_value=video_stream(b"x" * (CHUNK + 10)),
+            )
         )
 
     def attempt(self):
@@ -39,7 +42,7 @@ class UploadTest(BotFixture):
         self.assertIn("smaller clip", describe_upload(report["groups"][0]))
 
     def test_slow_progress_succeeds_past_old_limit(self):
-        with patch("bleau.uploads.time.monotonic", side_effect=[0, 0, 100]):
+        with patch("bleau.uploads.time.monotonic", side_effect=[0, 0, 700]):
             report = self.attempt()
         recent = report["recent"][0]
         self.assertEqual(recent["outcome"], "success")
@@ -152,7 +155,7 @@ class UploadTest(BotFixture):
                 state.db.close()
 
     def test_progress_visible_to_local_questions_before_transfer_ends(self):
-        self.fetch.return_value = b"x" * (4 * 1024**2 + 1)
+        self.fetch.return_value = video_stream(b"x" * (4 * 1024**2 + 1))
         checkpoint = []
 
         def progress(data):
@@ -167,7 +170,7 @@ class UploadTest(BotFixture):
 
     @patch("bleau.services.explain", return_value="UPLOAD_1")
     def test_scoped_diagnosis_used_verbatim(self, explain):
-        self.fetch.return_value = b"x" * 2**20
+        self.fetch.return_value = video_stream(b"x" * 2**20)
         self.connection.getresponse.side_effect = TimeoutError("private")
         self.attempt()
         self.bot.support.use_pi = True

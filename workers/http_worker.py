@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -37,7 +38,7 @@ def run(args, timeout, *, stdin=None, env=None, stderr=subprocess.DEVNULL):
         return output
 
 
-def serve(handler, content_type):
+def make_handler(handler, content_type, *, chunk_size=64 * 1024, write_timeout=30):
     class Request(BaseHTTPRequestHandler):
         timeout = 30
 
@@ -48,29 +49,56 @@ def serve(handler, content_type):
             self.send_response(204 if self.path == "/health" else 404)
             self.end_headers()
 
+        def headers_for_body(self, length):
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+
         def do_POST(self):
             size = int(self.headers.get("Content-Length", "0"))
             if self.path != "/" or not 0 < size <= 512_000:
                 return self.send_error(400)
+            started = False
             try:
                 data = json.loads(self.rfile.read(size))
                 with tempfile.TemporaryDirectory() as tmp:
                     result = handler(data, Path(tmp))
                     if result is None:
                         self.send_response(204)
-                        result = b""
+                        self.end_headers()
+                    elif isinstance(result, Path):
+                        # Keep the temporary directory alive until the stream
+                        # finishes or the consumer disconnects.
+                        with result.open("rb") as source:
+                            length = os.fstat(source.fileno()).st_size
+                            self.connection.settimeout(write_timeout)
+                            started = True
+                            self.headers_for_body(length)
+                            shutil.copyfileobj(source, self.wfile, length=chunk_size)
                     else:
-                        self.send_response(200)
-                    self.send_header("Content-Type", content_type)
-                    self.send_header("Content-Length", str(len(result)))
-                    self.end_headers()
-                    self.wfile.write(result)
+                        started = True
+                        self.headers_for_body(len(result))
+                        self.wfile.write(result)
             except Rejected as exc:
                 self.send_response(204)
                 self.send_header("X-Bleau-Reason", str(exc))
                 self.end_headers()
             except Exception as exc:
-                print("Worker failed:", type(exc).__name__, file=sys.stderr)
-                self.send_error(502)
+                # A Slack rejection can cause the bot to close the stream early.
+                if not started or not isinstance(
+                    exc, (BrokenPipeError, ConnectionResetError)
+                ):
+                    print("Worker failed:", type(exc).__name__, file=sys.stderr)
+                # A second HTTP response would corrupt a partially sent video.
+                if started:
+                    self.close_connection = True
+                else:
+                    self.send_error(502)
 
-    HTTPServer(("0.0.0.0", 8080), Request).serve_forever()
+    return Request
+
+
+def serve(handler, content_type, **options):
+    request = make_handler(handler, content_type, **options)
+    HTTPServer(("0.0.0.0", 8080), request).serve_forever()
