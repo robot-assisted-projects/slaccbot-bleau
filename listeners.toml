@@ -14,6 +14,10 @@ publishers = [
 channels = []
 users = []
 
+[threads]
+channels = []
+users = []
+
 [video]
 channels = []
 users = []

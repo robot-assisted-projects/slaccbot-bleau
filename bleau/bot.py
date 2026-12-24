@@ -5,6 +5,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 
+from . import threads_preview
 from .changes import ApprovalRequired
 from .channels import Channels
 from .diagnostics import Context
@@ -75,6 +76,7 @@ class Bot:
         )
         self.replies = Replies(client, state, bot_id)
         self.quick = Queue(3, 100)
+        self.previews = Queue(2, 10)
         self.media = Queue(1, 10)
         self.proposals = Queue(1, 4)
 
@@ -147,14 +149,28 @@ class Bot:
                 )
                 continue
             queue = self.media if decision.upload else self.quick
+            if decision.feature == "threads":
+                queue = self.previews
             trace.step("queued")
             if not queue.submit(self.deliver, context, decision, trace):
                 trace.step("rejected", "failed", "queue_full")
 
     def deliver(self, context, decision, trace):
-        send = self.replies.video if decision.upload else self.replies.link
+        channel, thread = context.channel, context.thread
+        target = decision.target
         try:
-            reply_id = send(context.channel, context.thread, decision.target, trace)
+            if decision.upload:
+                reply_id = self.replies.video(channel, thread, target, trace)
+            else:
+                preview = None
+                if decision.feature == "threads":
+                    trace.step("reading_embed")
+                    target, preview = threads_preview.read(target)
+                    if not target:
+                        trace.step("stopped", "failed", "threads_share_unresolved")
+                        return
+                    trace.step("preview_ready" if preview else "link_only")
+                reply_id = self.replies.link(channel, thread, target, trace, preview)
         except UploadFailed as exc:
             trace.metrics["failed_stage"] = trace.stage
             trace.step("stopped", "failed", str(exc))

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from urllib.parse import SplitResult
 
 from ..links import domain, links, video_site
-from . import archive, twitter, video
+from . import archive, threads, twitter, video
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,7 @@ class Listener:
 LISTENERS = (
     Listener("archive", archive.match),
     Listener("twitter", twitter.match),
+    Listener("threads", threads.match),
     Listener("video", video.match, upload=True),
 )
 
@@ -41,7 +42,12 @@ def site_label(url, settings):
         if site in ("vm.tiktok.com", "vt.tiktok.com"):
             return "tiktok.com"
         return site
-    for host in ("twitter.com", "x.com", *settings["archive"]["publishers"]):
+    for host in (
+        "twitter.com",
+        "x.com",
+        *threads.DOMAINS,
+        *settings["archive"]["publishers"],
+    ):
         if domain(url, host):
             return host
     return "other"

@@ -8,7 +8,10 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | --- | --- |
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
 | Twitter or X link | The corresponding xnotme.com URL. |
+| Public Threads post | The post text when available and a link to the Threads embed. You can read the preview in Slack without a Threads account. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
+
+The Threads listener recognizes `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It drops query strings and fragments and contacts only www.threads.com, without cookies or credentials. For short share links it asks Threads for the post address first. If Threads cannot resolve the share, the bot skips it. If the embed has no readable text, the bot replies with the embed link alone. Private or deleted posts may be unavailable. The preview covers the individual post, without the discussion below it.
 
 Each listener reply includes “react with ❌ to delete this reply”. Anyone can react with that `:x:` emoji. The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
 
@@ -55,7 +58,7 @@ docker compose up -d --build
 docker compose exec bot python -m bleau.status
 ```
 
-The helper writes individual Compose secret files inside a private, Git-ignored `secrets/` directory. Keep that directory mode 0700. Files are readable by the unprivileged container UID via individual read-only mounts. Recreate the affected services after rotating credentials. The base stack runs all three listeners without Pi or GitHub.
+The helper writes individual Compose secret files inside a private, Git-ignored `secrets/` directory. Keep that directory mode 0700. Files are readable by the unprivileged container UID via individual read-only mounts. Recreate the affected services after rotating credentials. The base stack runs all four listeners without Pi or GitHub.
 
 ### Slack permissions
 

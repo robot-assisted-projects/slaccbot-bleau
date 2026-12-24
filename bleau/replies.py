@@ -8,13 +8,14 @@ from .uploads import upload
 HINT = "react with ❌ to delete this reply"
 
 
-def post(client, channel, text, thread=None):
+def post(client, channel, text, thread=None, *, blocks=None):
     return client.chat_postMessage(
         channel=channel,
         text=text,
         thread_ts=thread,
         unfurl_links=False,
         unfurl_media=False,
+        **({"blocks": blocks} if blocks else {}),
     )
 
 
@@ -24,10 +25,18 @@ class Replies:
         self.state = state
         self.bot_id = bot_id
 
-    def link(self, channel, thread, url, trace):
+    def link(self, channel, thread, url, trace, preview=None):
         trace.step("posting")
         safe = url.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        reply = post(self.client, channel, f"<{safe}>\n{HINT}", thread)
+        text = f"<{safe}>\n{HINT}"
+        blocks = None
+        if preview:
+            # Keep arbitrary post text out of mrkdwn and notification fallbacks.
+            blocks = [
+                {"type": "section", "text": {"type": "plain_text", "text": preview}},
+                {"type": "section", "text": {"type": "mrkdwn", "text": text}},
+            ]
+        reply = post(self.client, channel, text, thread, blocks=blocks)
         self.state.save(channel, reply["ts"])
         return reply["ts"]
 

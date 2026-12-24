@@ -1,0 +1,157 @@
+from unittest.mock import MagicMock, call, patch
+
+from bleau.replies import HINT
+from bleau.threads_preview import HEADERS, MAX_HTML
+from tests.test_bot import BotFixture
+
+POST = "https://www.threads.com/@example.user/post/Ab_c-42"
+EMBED = "https://www.threads.com/t/Ab_c-42/embed"
+HTML = b"""
+<div class="AuthorIdentity"><a><span>example.user</span></a></div>
+<span class="BodyTextContainer"><span>One &amp; two</span><br>&lt;!channel&gt; &lt;@U123&gt; <a href="https://other.test">link</a></span>
+<span class="BodyTextContainer">Another post</span>
+<div>Log in</div>"""
+
+
+def response(status=200, data=HTML, location=None):
+    result = MagicMock(status=status)
+    result.read.return_value = data
+    result.getheader.return_value = location
+    result.__enter__.return_value = result
+    return result
+
+
+class ThreadsPreviewTest(BotFixture):
+    def setUp(self):
+        super().setUp()
+        self.connect = self.enterContext(patch("bleau.threads_preview.HTTPSConnection"))
+        self.http = self.connect.return_value
+        self.http.getresponse.return_value = response()
+
+    def test_same_post_is_read_once_and_rendered_as_plain_text(self):
+        for _ in range(2):
+            self.send(
+                f"<{POST}/?xmt=secret&amp;slof=1#fragment|Threads> "
+                "http://THREADS.net/t/Ab_c-42/ https://m.threads.com/%40user/post/Ab_c-42",
+                thread_ts="root",
+            )
+        self.connect.assert_called_once_with("www.threads.com", timeout=5)
+        self.http.request.assert_called_once_with(
+            "GET", "/t/Ab_c-42/embed", headers=HEADERS
+        )
+        self.http.close.assert_called_once()
+        self.client.chat_postMessage.assert_called_once()
+        reply = self.client.chat_postMessage.call_args.kwargs
+        self.assertEqual((reply["channel"], reply["thread_ts"]), ("C", "root"))
+        self.assertEqual(reply["text"], f"<{EMBED}>\n{HINT}")
+        self.assertEqual(reply["blocks"][1]["text"]["text"], reply["text"])
+        self.assertEqual(
+            reply["blocks"][0]["text"],
+            {
+                "type": "plain_text",
+                "text": "@example.user\nOne & two\n<!channel> <@U123> link",
+            },
+        )
+        self.assertFalse(reply["unfurl_links"] or reply["unfurl_media"])
+        self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
+        entry = self.state.history.local("C")["recent"][0]
+        self.assertEqual((entry["feature"], entry["site"]), ("threads", "threads.com"))
+        self.assertIn("preview_ready", entry["steps_ms"])
+        for secret in ("example.user", "Ab_c-42", "secret", "One & two"):
+            self.assertNotIn(secret, " ".join(self.state.db.iterdump()))
+
+    def test_share_uses_only_the_post_code_from_the_redirect(self):
+        self.http.getresponse.side_effect = [
+            response(302, location="/@someone/post/Ab_c-42?xmt=private"),
+            response(),
+        ]
+        self.send(
+            "https://m.threads.net/share/abc_1-Z?tracker=secret", channel_type="group"
+        )
+        self.assertEqual(
+            self.http.request.call_args_list,
+            [
+                call("HEAD", "/share/abc_1-Z/", headers=HEADERS),
+                call("GET", "/t/Ab_c-42/embed", headers=HEADERS),
+            ],
+        )
+        self.assertIn(EMBED, self.client.chat_postMessage.call_args.kwargs["text"])
+
+    def test_bad_share_destinations_are_never_followed_or_posted(self):
+        for i, redirect in enumerate(
+            [
+                response(302, location="https://threads.com.evil.test/@user/post/abc"),
+                response(302, location="//other.test/t/abc"),
+                response(302, location="/share/again"),
+                response(302, location="/login"),
+                response(200, location=POST),
+                TimeoutError(),
+            ]
+        ):
+            self.http.getresponse.side_effect = [redirect]
+            self.send("https://threads.com/share/xyz/", str(i))
+            self.assertEqual(self.http.request.call_count, i + 1)
+            self.assertEqual(
+                self.state.history.local("C")["recent"][0]["reason"],
+                "threads_share_unresolved",
+            )
+        self.client.chat_postMessage.assert_not_called()
+
+    def test_fallback_link_when_text_is_missing(self):
+        for i, result in enumerate(
+            [
+                response(200, b"<html>Log in</html>"),
+                response(200, b'<div class="AuthorIdentity">first</div>' + HTML),
+                response(200, b'<span class="BodyTextContainer">incomplete'),
+                response(200, HTML + b"x" * MAX_HTML),
+                response(302, location="https://other.test"),
+                response(429),
+                TimeoutError(),
+            ]
+        ):
+            self.http.getresponse.side_effect = [result]
+            self.send(POST, str(i))
+            self.client.chat_postMessage.assert_called_once_with(
+                channel="C",
+                thread_ts="parent",
+                text=f"<{EMBED}>\n{HINT}",
+                unfurl_links=False,
+                unfurl_media=False,
+            )
+            self.assertIn(
+                "link_only", self.state.history.local("C")["recent"][0]["steps_ms"]
+            )
+            self.client.chat_postMessage.reset_mock()
+
+    def test_long_text_fits_a_slack_section(self):
+        self.http.getresponse.return_value = response(
+            data=b'<span class="BodyTextContainer">' + b"x" * 3001 + b"</span>"
+        )
+        self.send(POST)
+        blocks = self.client.chat_postMessage.call_args.kwargs["blocks"]
+        self.assertEqual(blocks[0]["text"]["text"], "x" * 2999 + "…")
+        self.assertIn(EMBED, blocks[1]["text"]["text"])
+
+    def test_only_post_and_share_links_trigger_lookups(self):
+        self.send(
+            f"{EMBED} {POST}/embed https://threads.com/@someone "
+            "https://threads.net/ https://www.threads.com/search?q=hello "
+            "https://threads.com.evil.test/t/a https://evil@threads.net/t/b "
+            "https://unrelated.threads.com/share/code https://threads.net/t/../abc "
+            "https://threads.net/share/abc%2Fdef https://threads.net/@example/post/"
+        )
+        self.connect.assert_not_called()
+        self.client.chat_postMessage.assert_not_called()
+
+    def test_exclusions_apply_before_fetch_and_leave_twitter_alone(self):
+        self.settings["threads"]["channels"] = ["C"]
+        self.settings["threads"]["users"] = ["excluded"]
+        self.send(f"{POST} https://x.com/example/status/1")
+        self.send(
+            "https://threads.net/share/token", "second", channel="D", user="excluded"
+        )
+        self.connect.assert_not_called()
+        self.client.chat_postMessage.assert_called_once()
+        self.assertIn(
+            "xnotme.com", self.client.chat_postMessage.call_args.kwargs["text"]
+        )

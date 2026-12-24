@@ -13,7 +13,12 @@ FLOW = f"""Human channel messages only. Ignore bots, edits, retries and DMs.
 Ordinary links are deduplicated. Each listener has its own channel and user exclusions.
 Archive checks the configured publisher list and a nonempty path, not actual paywall
 status. Replies with archive.is/newest, removes query and fragment, never submits.
-Twitter or X domains become xnotme.com. Video requires a supported individual
+Twitter or X domains become xnotme.com. Threads supports threads.com and
+threads.net /@handle/post/, /t/ and /share/ links. It reads the public embed
+without signing in. preview_ready means the reply includes post text, link_only
+means only an embed link was available. A successful reply does not guarantee
+the post is public or still available. threads_share_unresolved means no post
+address could be obtained from the share link. Video requires a supported individual
 post URL (YouTube, Instagram, TikTok, native Reddit video, Vimeo, Dailymotion,
 Streamable, Twitch clips/videos, Facebook). No generic websites or playlists.
 One media worker runs yt-dlp for at most {DOWNLOAD_LIMIT}s, no cookies or login, excludes

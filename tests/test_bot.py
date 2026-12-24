@@ -50,6 +50,7 @@ class BotFixture(unittest.TestCase):
             self.client, self.state, self.settings, "team", "BOT", self.github
         )
         self.bot.quick = self.bot.media = self.bot.proposals = Synchronous()
+        self.bot.previews = Synchronous()
         self.bot.support.queue = Synchronous()
 
     def send(self, text, event_id="event", **extra):
