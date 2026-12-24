@@ -1,11 +1,15 @@
-"""The deletion capability is restricted to recorded listener replies."""
+"""Only recorded listener replies accept deletion or expansion reactions."""
+
+import time
 
 from slack_sdk.errors import SlackApiError
 
+from . import fxtwitter, twitter_messages
 from .services import fetch_video
 from .uploads import upload
 
 HINT = "react with ❌ to delete this reply"
+THREAD_HINT = "react with :thread: to post the Twitter thread to this Slack thread"
 
 
 def post(client, channel, text, thread=None, *, blocks=None):
@@ -25,10 +29,12 @@ class Replies:
         self.state = state
         self.bot_id = bot_id
 
-    def link(self, channel, thread, url, trace, preview=None):
+    def link(self, context, url, trace, preview=None, post_id=None):
         trace.step("posting")
         safe = url.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         text = f"<{safe}>\n{HINT}"
+        if post_id:
+            text += f"\n{THREAD_HINT}"
         blocks = None
         if preview:
             # Keep arbitrary post text out of mrkdwn and notification fallbacks.
@@ -36,9 +42,69 @@ class Replies:
                 {"type": "section", "text": {"type": "plain_text", "text": preview}},
                 {"type": "section", "text": {"type": "mrkdwn", "text": text}},
             ]
-        reply = post(self.client, channel, text, thread, blocks=blocks)
-        self.state.save(channel, reply["ts"])
-        return reply["ts"]
+        channel = context.channel
+        reply = post(self.client, channel, text, context.thread, blocks=blocks)
+        ts = reply["ts"]
+        self.state.save(channel, ts, twitter=(context, post_id) if post_id else None)
+        if post_id:
+            try:
+                self.client.reactions_add(channel=channel, timestamp=ts, name="thread")
+            except Exception:
+                # The link is already live and members can still react manually.
+                trace.step("reaction_failed")
+        return ts
+
+    def twitter_thread(self, context, source_ts, post_id, trace):
+        channel, thread = context.channel, context.thread
+        first = None
+        try:
+            if not self.state.lookup(channel, source_ts):
+                trace.step("stopped", "skipped", "source_deleted")
+                return
+            trace.step("fetching_thread")
+            posts = fxtwitter.read(post_id)
+            if not posts:
+                if self.state.lookup(channel, source_ts):
+                    text = (
+                        "I couldn’t retrieve this Twitter thread. Try removing and "
+                        "adding 🧵 again later, or use the xnotme link above."
+                    )
+                    reply = post(self.client, channel, f"{text}\n{HINT}", thread)
+                    self.state.save(channel, reply["ts"])
+                trace.step("stopped", "failed", "thread_unavailable")
+                return
+            trace.step("posting")
+            for text, blocks in twitter_messages.messages(posts, post_id, HINT):
+                if first:
+                    time.sleep(1)  # Pace successive replies to the same channel.
+                if not self.state.lookup(channel, source_ts):
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
+                reply = self._post_thread_page(channel, thread, text, blocks)
+                self.state.save(
+                    channel, reply["ts"], expanded_from=source_ts if not first else None
+                )
+                first = first or reply["ts"]
+            trace.step("posted", "success", reply_id=first)
+        except Exception:
+            trace.step(
+                "stopped", "failed", "reply_failed" if not first else "partial_thread"
+            )
+            raise
+        finally:
+            self.state.release_twitter(channel, source_ts)
+
+    def _post_thread_page(self, channel, thread, text, blocks):
+        try:
+            return post(self.client, channel, text, thread, blocks=blocks)
+        except SlackApiError as exc:
+            # A remote image can disappear before Slack validates it.
+            if exc.response["error"] != "invalid_blocks":
+                raise
+            without_images = [b for b in blocks if b["type"] != "image"]
+            if len(without_images) == len(blocks):
+                raise
+            return post(self.client, channel, text, thread, blocks=without_images)
 
     def video(self, channel, thread, url, trace):
         trace.step("downloading")

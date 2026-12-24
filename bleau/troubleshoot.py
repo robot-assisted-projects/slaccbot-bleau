@@ -13,7 +13,13 @@ FLOW = f"""Human channel messages only. Ignore bots, edits, retries and DMs.
 Ordinary links are deduplicated. Each listener has its own channel and user exclusions.
 Archive checks the configured publisher list and a nonempty path, not actual paywall
 status. Replies with archive.is/newest, removes query and fragment, never submits.
-Twitter or X domains become xnotme.com. Threads supports threads.com and
+Twitter or X domains become xnotme.com. For post links the bot adds :thread:
+to its reply. A member clicking or adding :thread: asks FxTwitter for the
+author's public thread once per link reply. twitter_thread tracks that request.
+Photos may appear inline. Results can be incomplete and span up to four replies.
+reaction_failed means the bot could not add the emoji. Add it manually.
+For thread_unavailable, remove and add the reaction to retry. partial_thread
+means Slack received only some replies. Threads supports threads.com and
 threads.net /@handle/post/, /t/ and /share/ links. It reads the public embed
 without signing in. preview_ready means the reply includes post text, link_only
 means only an embed link was available. A successful reply does not guarantee

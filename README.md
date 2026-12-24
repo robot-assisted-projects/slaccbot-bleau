@@ -7,9 +7,13 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | Trigger | Response in the original thread |
 | --- | --- |
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
-| Twitter or X link | The corresponding xnotme.com URL. |
+| Twitter or X link | The corresponding xnotme.com URL. On post links, click the bot’s 🧵 reaction to read the Twitter thread in Slack. |
 | Public Threads post | The post text when available and a link to the Threads embed. You can read the preview in Slack without a Threads account. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
+
+For Twitter/X posts, Slaccbot adds 🧵 (`:thread:`) to its own link reply. Only a member’s reaction starts the lookup. You can also add 🧵 manually if the bot couldn’t add it. Slaccbot sends numeric post IDs to [FxTwitter](https://docs.fxembed.com/api/twitter/operations/2threadid/) and posts the author’s connected public posts in order, with photos when available. It links to videos on X. Several people can click without creating duplicate copies.
+
+FxTwitter can return incomplete threads. Private or deleted posts may be unavailable. If the lookup fails, remove and re-add your reaction to retry. Longer threads split across up to four Slack replies, each with its own ❌ control. The Slack copy is a snapshot and does not follow later edits or deletions on X.
 
 The Threads listener recognizes `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It drops query strings and fragments and contacts only www.threads.com, without cookies or credentials. For short share links it asks Threads for the post address first. If Threads cannot resolve the share, the bot skips it. If the embed has no readable text, the bot replies with the embed link alone. Private or deleted posts may be unavailable. The preview covers the individual post, without the discussion below it.
 
@@ -42,6 +46,8 @@ For uploads, a trace distinguishes getting an upload URL, connecting, sending th
 
 Queries exclude records exactly 24 hours after arrival. Startup and a once-per-minute cleanup remove expired rows even during idle periods. No older messages are backfilled. Separate bookkeeping keeps event IDs for 24 hours, rate-limit entries for one hour, and listener reply identifiers until deletion so ❌ still works later. To recognize follow-ups across restarts, the bot keeps the channel, thread, member, scope and last question and answer timestamps for 24 hours after the latest answer. It stores no conversation text. The 24-hour window applies to this installation's diagnostics. Slack posts and data sent to DeepSeek have their own retention policies.
 
+For a pending 🧵 action, the bot keeps the Twitter post ID, Slack reply and parent identifiers, and public reporting flag across restarts. It removes that mapping after posting the expansion or deleting the link reply with ❌. It stores no tweet text or images in SQLite.
+
 The Compose stack disables Docker's separate container logs. Use `docker compose exec bot python -m bleau.status` for a read-only summary grouped by feature, outcome and reason, with last occurrence in UTC and count. Use `docker compose ps` for container state.
 
 ## Install the Slack app
@@ -62,7 +68,7 @@ The helper writes individual Compose secret files inside a private, Git-ignored 
 
 ### Slack permissions
 
-The manifest uses bot scopes only. Channels and private groups provide message events and channel metadata. The bot also uses public channel joining, chat posting and deletion, file uploads and deletion, reactions, and DM events. It recognizes mentions in ordinary channel message events to avoid double processing.
+The manifest uses bot scopes only. Channels and private groups provide message events and channel metadata. The bot also uses public channel joining, chat posting and deletion, file uploads and deletion, and DM events. It uses `reactions:write` to add 🧵 and `reactions:read` for member reactions. It recognizes mentions in ordinary channel message events to avoid double processing.
 
 The following extra permissions are reserved for future features. Granting a scope authorizes the bot to use it now, even before a feature is written. Register any new slash commands or events separately in the manifest.
 
@@ -71,7 +77,6 @@ The following extra permissions are reserved for future features. Granting a sco
 | `app_mentions:read`, `commands` | Dedicated mention events, shortcuts and slash commands |
 | `im:read`, `im:write` | Inspect DM conversation metadata and open DMs |
 | `users:read`, `emoji:read` | Look up workspace profiles and custom emoji |
-| `reactions:write` | Add and remove the bot's reactions |
 | `files:read` | Read files in conversations the app can access |
 | `pins:read`, `bookmarks:read` | Retrieve pins and channel bookmarks |
 

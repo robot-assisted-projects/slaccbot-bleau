@@ -4,20 +4,27 @@ import sqlite3
 import threading
 import time
 
-from .diagnostics import DAY, History
+from .diagnostics import DAY, Context, History
 from .threads import SupportThreads
 
 
 class State:
     def __init__(self, path):
         self.lock = threading.Lock()
+        self.expanding = set()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.executescript("""
             PRAGMA secure_delete=ON;
+            PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, created INTEGER);
             CREATE INDEX IF NOT EXISTS event_age ON events(created);
             CREATE TABLE IF NOT EXISTS replies (
                 channel TEXT, ts TEXT, file TEXT UNIQUE, UNIQUE(channel,ts)
+            );
+            CREATE TABLE IF NOT EXISTS twitter_links (
+                channel TEXT, ts TEXT, thread TEXT, public INTEGER, post_id TEXT,
+                PRIMARY KEY(channel,ts),
+                FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS requests (member TEXT, created INTEGER);
             CREATE TABLE IF NOT EXISTS questions (member TEXT, created INTEGER);
@@ -74,11 +81,41 @@ class State:
             self.db.execute(f"INSERT INTO {table} VALUES (?,?)", (user, now))
             return True
 
-    def save(self, channel, ts=None, file=None):
+    def save(self, channel, ts=None, file=None, *, twitter=None, expanded_from=None):
         with self.lock, self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO replies VALUES (?,?,?)", (channel, ts, file)
             )
+            if twitter:
+                context, post_id = twitter
+                self.db.execute(
+                    "INSERT OR IGNORE INTO twitter_links VALUES (?,?,?,?,?)",
+                    (channel, ts, context.thread, context.public, post_id),
+                )
+            if expanded_from:
+                # Consume the action with the first page, even if the bot
+                # restarts before it has finished posting the remaining pages.
+                self.db.execute(
+                    "DELETE FROM twitter_links WHERE channel=? AND ts=?",
+                    (channel, expanded_from),
+                )
+
+    def claim_twitter(self, channel, ts):
+        """Only one queued or running expansion per bot reply."""
+        with self.lock:
+            if (channel, ts) in self.expanding:
+                return None
+            row = self.db.execute(
+                "SELECT thread,public,post_id FROM twitter_links WHERE channel=? AND ts=?",
+                (channel, ts),
+            ).fetchone()
+            if row:
+                self.expanding.add((channel, ts))
+                return Context(channel, row[0], bool(row[1])), row[2]
+
+    def release_twitter(self, channel, ts):
+        with self.lock:
+            self.expanding.discard((channel, ts))
 
     def lookup(self, channel=None, ts=None, file=None):
         with self.lock:

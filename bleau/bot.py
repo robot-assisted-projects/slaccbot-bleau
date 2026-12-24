@@ -9,7 +9,7 @@ from . import threads_preview
 from .changes import ApprovalRequired
 from .channels import Channels
 from .diagnostics import Context
-from .listeners import decisions
+from .listeners import decisions, twitter
 from .replies import Replies, post
 from .services import MediaFailure
 from .troubleshoot import Troubleshooter
@@ -108,7 +108,10 @@ class Bot:
             self.quick.submit(self.join, event["channel"])
             return
         if kind == "reaction_added":
-            self.quick.submit(self.replies.delete, event)
+            if event.get("reaction") == "thread":
+                self.request_twitter_thread(event)
+            elif event.get("reaction") == "x":
+                self.quick.submit(self.replies.delete, event)
             return
         if (
             event.get("subtype")
@@ -155,6 +158,34 @@ class Bot:
             if not queue.submit(self.deliver, context, decision, trace):
                 trace.step("rejected", "failed", "queue_full")
 
+    def request_twitter_thread(self, event):
+        item = event.get("item") or {}
+        channel, ts = item.get("channel"), item.get("ts")
+        user = event.get("user")
+        config = self.settings["twitter"]
+        if (
+            item.get("type") != "message"
+            or not channel
+            or not ts
+            or event.get("item_user", self.bot_id) != self.bot_id
+            or not user
+            or user == self.bot_id
+            or event.get("bot_id")
+            or event.get("app_id")
+            or channel in config["channels"]
+            or user in config["users"]
+        ):
+            return
+        if source := self.state.claim_twitter(channel, ts):
+            context, post_id = source
+            trace = self.state.history.start(context, "twitter_thread", "x.com")
+            trace.step("queued")
+            if not self.previews.submit(
+                self.replies.twitter_thread, context, ts, post_id, trace
+            ):
+                self.state.release_twitter(channel, ts)
+                trace.step("rejected", "failed", "queue_full")
+
     def deliver(self, context, decision, trace):
         channel, thread = context.channel, context.thread
         target = decision.target
@@ -170,7 +201,10 @@ class Bot:
                         trace.step("stopped", "failed", "threads_share_unresolved")
                         return
                     trace.step("preview_ready" if preview else "link_only")
-                reply_id = self.replies.link(channel, thread, target, trace, preview)
+                post_id = (
+                    twitter.post_id(target) if decision.feature == "twitter" else None
+                )
+                reply_id = self.replies.link(context, target, trace, preview, post_id)
         except UploadFailed as exc:
             trace.metrics["failed_stage"] = trace.stage
             trace.step("stopped", "failed", str(exc))
