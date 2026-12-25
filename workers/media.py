@@ -13,6 +13,7 @@ from bleau.links import parse, video_site
 from bleau.media_limits import CHUNK, DOWNLOAD_LIMIT, MAX_BYTES, STREAM_WRITE_TIMEOUT
 
 from .http_worker import Rejected, run, serve
+from .threads_video import download_mp4
 
 
 def reddit_post(url):
@@ -47,7 +48,7 @@ def reddit_post(url):
     return None
 
 
-def has_video(path):
+def has_video(path, *, require_mp4=False):
     # Uppercase V excludes cover art, thumbnails and attached pictures.
     streams = run(
         [
@@ -56,6 +57,8 @@ def has_video(path):
             "error",
             "-protocol_whitelist",
             "file",
+            # A CDN can label even a still image video/mp4. Require the MP4 demuxer.
+            *(["-f", "mov"] if require_mp4 else []),
             "-select_streams",
             "V:0",
             "-show_entries",
@@ -101,7 +104,15 @@ def failure_reason(errors):
 
 def download(data, tmp):
     try:
-        return _download(data, tmp)
+        threads = data.get("source") == "threads"
+        if threads:
+            path = tmp / "clip.mp4"
+            download_mp4(data["url"], path)
+        else:
+            path = _download(data, tmp)
+            if path is None:
+                return None
+        return _validated(path, require_mp4=threads)
     except (subprocess.TimeoutExpired, TimeoutError):
         raise Rejected("timeout") from None
 
@@ -166,13 +177,16 @@ def _download(data, tmp):
             )
         except RuntimeError:
             raise Rejected(failure_reason(errors)) from None
-    path = tmp / "clip.mp4"
+    return tmp / "clip.mp4"
+
+
+def _validated(path, *, require_mp4):
     if path.is_symlink() or not path.is_file() or not path.stat().st_size:
         raise Rejected("no_output")
     if path.stat().st_size > MAX_BYTES:
         raise Rejected("too_large")
     try:
-        if has_video(path):
+        if has_video(path, require_mp4=require_mp4):
             return path
     except (RuntimeError, ValueError, KeyError):
         raise Rejected("validation_failed") from None

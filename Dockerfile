@@ -20,8 +20,8 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY requirements-media.txt .
 RUN pip install --no-cache-dir -r requirements-media.txt
-COPY workers/media.py workers/http_worker.py workers/
-COPY bleau/links.py bleau/media_limits.py bleau/
+COPY workers/media.py workers/threads_video.py workers/http_worker.py workers/
+COPY bleau/links.py bleau/media_limits.py bleau/threads_media.py bleau/
 USER 10001:10001
 CMD ["python", "-m", "workers.media"]
 

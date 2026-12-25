@@ -187,24 +187,101 @@ class Bot:
                 trace.step("rejected", "failed", "queue_full")
 
     def deliver(self, context, decision, trace):
-        channel, thread = context.channel, context.thread
-        target = decision.target
+        if decision.upload:
+            return self._video(context, decision.target, trace)
         try:
-            if decision.upload:
-                reply_id = self.replies.video(channel, thread, target, trace)
-            else:
-                preview = None
-                if decision.feature == "threads":
-                    trace.step("reading_embed")
-                    target, preview = threads_preview.read(target)
-                    if not target:
-                        trace.step("stopped", "failed", "threads_share_unresolved")
-                        return
-                    trace.step("preview_ready" if preview else "link_only")
-                post_id = (
-                    twitter.post_id(target) if decision.feature == "twitter" else None
-                )
-                reply_id = self.replies.link(context, target, trace, preview, post_id)
+            if decision.feature == "threads":
+                self._threads(context, decision, trace)
+                return
+            post_id = (
+                twitter.post_id(decision.target)
+                if decision.feature == "twitter"
+                else None
+            )
+            reply_id = self.replies.link(context, decision.target, trace, post_id)
+        except Exception:
+            reason = "reply_failed" if trace.stage == "posting" else "listener_failed"
+            trace.step("stopped", "failed", reason)
+            raise
+        trace.step("posted", "success", reply_id=reply_id)
+
+    def _threads(self, context, decision, trace):
+        trace.step("reading_embed")
+        embed = threads_preview.read_post(decision.target)
+        if not embed:
+            trace.step("stopped", "failed", "threads_share_unresolved")
+            return
+        if embed.text:
+            trace.step("preview_ready")
+        elif embed.images or embed.videos:
+            trace.step("media_only")
+        else:
+            trace.step("link_only")
+        trace.metrics.update(
+            unavailable=embed.unavailable,
+            images_failed=0,
+            videos_requested=len(embed.videos),
+            videos_uploaded=0,
+        )
+        reply_id = self.replies.threads_post(context, embed, trace)
+        if not embed.videos:
+            self._finish_threads(context, reply_id, trace)
+            return
+        # Hand the whole carousel to the media queue in a single slot. Only
+        # that job owns the parent trace once submission succeeds.
+        trace.step("videos_queued", reply_id=reply_id)
+        if not self.media.submit(
+            self._threads_videos, context, decision.site, embed.videos, reply_id, trace
+        ):
+            self._finish_threads(context, reply_id, trace, queue_full=True)
+
+    def _threads_videos(self, context, site, videos, reply_id, trace):
+        for index, url in enumerate(videos, 1):
+            if not self.state.lookup(context.channel, reply_id):
+                trace.step("stopped", "skipped", "source_deleted")
+                return
+            child = self.state.history.start(context, "threads_video", site)
+            child.metrics["video_index"] = index
+            if self._video(context, url, child, threads=True):
+                trace.metrics["videos_uploaded"] += 1
+                trace.progress()
+        self._finish_threads(context, reply_id, trace)
+
+    def _finish_threads(self, context, reply_id, trace, *, queue_full=False):
+        counts = trace.metrics
+        requested = counts["videos_requested"]
+        missing = requested - counts["videos_uploaded"]
+        notices = []
+        if counts["unavailable"]:
+            notices.append("Some media was unavailable in the public Threads embed.")
+        if counts["images_failed"]:
+            notices.append("Slack couldn't display some Threads photos.")
+        if queue_full:
+            notices.append(
+                "The video queue is full, so I couldn't upload the Threads videos."
+            )
+        elif missing:
+            videos = (
+                "the Threads video"
+                if requested == 1
+                else f"{missing} of {requested} Threads videos"
+            )
+            notices.append(f"I couldn't confirm delivery of {videos}.")
+        if not notices:
+            trace.step("posted", "success", reply_id=reply_id)
+            return
+        reason = "queue_full" if queue_full else "partial_media"
+        trace.step("incomplete", "failed", reason, reply_id=reply_id)
+        try:
+            self.replies.media_notice(context, " ".join(notices))
+        except Exception:
+            trace.step("notice_failed", "failed", reason, reply_id=reply_id)
+
+    def _video(self, context, url, trace, *, threads=False):
+        try:
+            reply_id = self.replies.video(
+                context.channel, context.thread, url, trace, threads=threads
+            )
         except UploadFailed as exc:
             trace.metrics["failed_stage"] = trace.stage
             trace.step("stopped", "failed", str(exc))
@@ -215,16 +292,17 @@ class Bot:
                 else "failed"
             )
             trace.step("stopped", outcome, exc.reason)
-        except Exception:
+        except Exception as exc:
             reason = {
-                "posting": "reply_failed",
                 "downloading": "media_worker_failed",
                 "shared": "reply_tracking_failed",
             }.get(trace.stage, "listener_failed")
             trace.step("stopped", "failed", reason)
-            raise
+            logger.error("Video delivery failed (%s)", type(exc).__name__)
         else:
             trace.step("posted", "success", reply_id=reply_id)
+            return True
+        return False
 
     def direct_message(self, event):
         """Reserved for future DM features. Never dispatch channel listeners here."""
