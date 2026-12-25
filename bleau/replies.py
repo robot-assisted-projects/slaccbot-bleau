@@ -6,6 +6,7 @@ from slack_sdk.errors import SlackApiError
 
 from . import fxtwitter, twitter_messages
 from .services import fetch_video
+from .slack_links import image_blocks, read_message
 from .uploads import upload
 
 HINT = "react with ❌ to delete this reply"
@@ -28,6 +29,43 @@ class Replies:
         self.client = client
         self.state = state
         self.bot_id = bot_id
+
+    def slack_images(self, context, target, trace):
+        try:
+            channel, ts, thread_ts = target.split(":", 2)
+        except ValueError:
+            trace.step("stopped", "failed", "invalid_target")
+            return None
+        trace.step("reading_message")
+        try:
+            message = read_message(self.client, channel, ts, thread_ts)
+        except SlackApiError:
+            trace.step("stopped", "skipped", "message_unavailable")
+            return None
+        if not message:
+            trace.step("stopped", "skipped", "message_unavailable")
+            return None
+        blocks = image_blocks(message)
+        if not blocks:
+            trace.step("stopped", "skipped", "no_images")
+            return None
+        trace.step("posting")
+        blocks.append(
+            {
+                "type": "context",
+                "elements": [{"type": "plain_text", "text": HINT}],
+            }
+        )
+        reply = post(
+            self.client,
+            context.channel,
+            f"Images from the linked Slack message\n{HINT}",
+            context.thread,
+            blocks=blocks,
+        )
+        timestamp = reply["ts"]
+        self.state.save(context.channel, timestamp)
+        return timestamp
 
     def link(self, context, url, trace, preview=None, post_id=None):
         trace.step("posting")

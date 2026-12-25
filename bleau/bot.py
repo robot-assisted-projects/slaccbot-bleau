@@ -152,7 +152,7 @@ class Bot:
                 )
                 continue
             queue = self.media if decision.upload else self.quick
-            if decision.feature == "threads":
+            if decision.feature in ("threads", "slack"):
                 queue = self.previews
             trace.step("queued")
             if not queue.submit(self.deliver, context, decision, trace):
@@ -192,6 +192,10 @@ class Bot:
         try:
             if decision.upload:
                 reply_id = self.replies.video(channel, thread, target, trace)
+            elif decision.feature == "slack":
+                reply_id = self.replies.slack_images(context, target, trace)
+                if reply_id is None:
+                    return
             else:
                 preview = None
                 if decision.feature == "threads":

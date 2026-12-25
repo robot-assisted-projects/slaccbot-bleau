@@ -18,6 +18,10 @@ users = []
 channels = []
 users = []
 
+[slack]
+channels = []
+users = []
+
 [video]
 channels = []
 users = []

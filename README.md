@@ -9,6 +9,7 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
 | Twitter or X link | The corresponding xnotme.com URL. On post links, click the bot’s 🧵 reaction to read the Twitter thread in Slack. |
 | Public Threads post | The post text when available and a link to the Threads embed. You can read the preview in Slack without a Threads account. |
+| Slack message permalink | Images attached to the message, posted as Slack image blocks. The bot reads the linked message with its own Slack token and posts up to ten image attachments. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
 
 For Twitter/X posts, Slaccbot adds 🧵 (`:thread:`) to its own link reply. Only a member’s reaction starts the lookup. You can also add 🧵 manually if the bot couldn’t add it. Slaccbot sends numeric post IDs to [FxTwitter](https://docs.fxembed.com/api/twitter/operations/2threadid/) and posts the author’s connected public posts in order, with photos when available. It links to videos on X. Several people can click without creating duplicate copies.
@@ -16,6 +17,8 @@ For Twitter/X posts, Slaccbot adds 🧵 (`:thread:`) to its own link reply. Only
 FxTwitter can return incomplete threads. Private or deleted posts may be unavailable. If the lookup fails, remove and re-add your reaction to retry. Longer threads split across up to four Slack replies, each with its own ❌ control. The Slack copy is a snapshot and does not follow later edits or deletions on X.
 
 The Threads listener recognizes `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It drops query strings and fragments and contacts only www.threads.com, without cookies or credentials. For short share links it asks Threads for the post address first. If Threads cannot resolve the share, the bot skips it. If the embed has no readable text, the bot replies with the embed link alone. Private or deleted posts may be unavailable. The preview covers the individual post, without the discussion below it.
+
+Slack message permalinks use `/archives/.../p...` on the workspace domain. The `slack` listener fetches the linked message through Slack and replies with its image attachments as Slack image blocks. Messages without image files are skipped. The bot can only read conversations the app has access to. Exclusions in `listeners.toml` apply before the lookup.
 
 Each listener reply includes “react with ❌ to delete this reply”. Anyone can react with that `:x:` emoji. The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
 

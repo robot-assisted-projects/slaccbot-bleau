@@ -24,7 +24,10 @@ threads.net /@handle/post/, /t/ and /share/ links. It reads the public embed
 without signing in. preview_ready means the reply includes post text, link_only
 means only an embed link was available. A successful reply does not guarantee
 the post is public or still available. threads_share_unresolved means no post
-address could be obtained from the share link. Video requires a supported individual
+address could be obtained from the share link. Slack permalinks to
+/archives/.../p... are read through Slack and image attachments are posted in
+the thread. no_images or message_unavailable means no reply was posted. Video
+requires a supported individual
 post URL (YouTube, Instagram, TikTok, native Reddit video, Vimeo, Dailymotion,
 Streamable, Twitch clips/videos, Facebook). No generic websites or playlists.
 One media worker runs yt-dlp for at most {DOWNLOAD_LIMIT}s, no cookies or login, excludes
