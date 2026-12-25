@@ -6,6 +6,7 @@ from slack_sdk.errors import SlackApiError
 
 from . import fxtwitter, twitter_messages
 from .services import fetch_video
+from .threads_media import open_video
 from .uploads import upload
 
 HINT = "react with ❌ to delete this reply"
@@ -29,21 +30,52 @@ class Replies:
         self.state = state
         self.bot_id = bot_id
 
-    def link(self, context, url, trace, preview=None, post_id=None):
+    def link(self, context, url, trace, preview=None, post_id=None, images=None):
         trace.step("posting")
         safe = url.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         text = f"<{safe}>\n{HINT}"
         if post_id:
             text += f"\n{THREAD_HINT}"
-        blocks = None
-        if preview:
-            # Keep arbitrary post text out of mrkdwn and notification fallbacks.
-            blocks = [
-                {"type": "section", "text": {"type": "plain_text", "text": preview}},
-                {"type": "section", "text": {"type": "mrkdwn", "text": text}},
-            ]
+        image_blocks = [
+            {
+                "type": "image",
+                "image_url": image,
+                "alt_text": f"Photo from Threads post {index}",
+            }
+            for index, image in enumerate(images or (), 1)
+        ]
+
+        def blocks(include_images):
+            result = []
+            if preview:
+                result.append(
+                    {"type": "section", "text": {"type": "plain_text", "text": preview}}
+                )
+            if include_images:
+                result.extend(image_blocks)
+            if result:
+                result.append(
+                    {"type": "section", "text": {"type": "mrkdwn", "text": text}}
+                )
+                return result
+            return None
+
         channel = context.channel
-        reply = post(self.client, channel, text, context.thread, blocks=blocks)
+        try:
+            reply = post(
+                self.client, channel, text, context.thread, blocks=blocks(True)
+            )
+        except SlackApiError as exc:
+            try:
+                invalid = exc.response["error"] == "invalid_blocks"
+            except (KeyError, TypeError):
+                invalid = False
+            if image_blocks and invalid:
+                reply = post(
+                    self.client, channel, text, context.thread, blocks=blocks(False)
+                )
+            else:
+                raise
         ts = reply["ts"]
         self.state.save(channel, ts, twitter=(context, post_id) if post_id else None)
         if post_id:
@@ -106,16 +138,27 @@ class Replies:
                 raise
             return post(self.client, channel, text, thread, blocks=without_images)
 
-    def video(self, channel, thread, url, trace):
-        trace.step("downloading")
-        with fetch_video(url) as media:
-            uploaded = upload(self.client, media, channel, thread, HINT, trace)
-        trace.step("shared")
+    def _save_upload(self, channel, thread, uploaded):
         # Completion may return only a file ID, with shares appearing later.
         shares = uploaded.get("shares") or {}
         entries = [e for group in shares.values() for e in group.get(channel, [])]
         ts = next((e["ts"] for e in entries if e.get("thread_ts") == thread), None)
         self.state.save(channel, ts, uploaded["id"])
+
+    def video(self, channel, thread, url, trace):
+        trace.step("downloading")
+        with fetch_video(url) as media:
+            uploaded = upload(self.client, media, channel, thread, HINT, trace)
+        trace.step("shared")
+        self._save_upload(channel, thread, uploaded)
+        return uploaded["id"]
+
+    def threads_video(self, channel, thread, url, trace):
+        trace.step("downloading")
+        with open_video(url) as media:
+            uploaded = upload(self.client, media, channel, thread, HINT, trace)
+        trace.step("shared")
+        self._save_upload(channel, thread, uploaded)
         return uploaded["id"]
 
     def _find(self, item):

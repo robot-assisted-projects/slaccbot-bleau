@@ -194,17 +194,33 @@ class Bot:
                 reply_id = self.replies.video(channel, thread, target, trace)
             else:
                 preview = None
+                embed = None
                 if decision.feature == "threads":
                     trace.step("reading_embed")
-                    target, preview = threads_preview.read(target)
-                    if not target:
+                    embed = threads_preview.read_post(target)
+                    if not embed:
                         trace.step("stopped", "failed", "threads_share_unresolved")
                         return
+                    target, preview = embed.url, embed.text
                     trace.step("preview_ready" if preview else "link_only")
                 post_id = (
                     twitter.post_id(target) if decision.feature == "twitter" else None
                 )
-                reply_id = self.replies.link(context, target, trace, preview, post_id)
+                reply_id = self.replies.link(
+                    context,
+                    target,
+                    trace,
+                    preview,
+                    post_id,
+                    images=embed.images if embed else None,
+                )
+                if embed:
+                    for video in embed.videos:
+                        try:
+                            self.replies.threads_video(channel, thread, video, trace)
+                        except (UploadFailed, MediaFailure):
+                            # Keep the readable reply when one media item fails.
+                            continue
         except UploadFailed as exc:
             trace.metrics["failed_stage"] = trace.stage
             trace.step("stopped", "failed", str(exc))
