@@ -7,6 +7,7 @@ import secrets
 import tomllib
 from urllib.request import Request, urlopen
 
+from .proposal_limits import PROPOSAL_TIMEOUT
 from .services import ask_pi
 
 REPO = "robot-assisted-projects/slaccbot-bleau"
@@ -18,6 +19,52 @@ class ApprovalRequired(Exception):
     pass
 
 
+class NoChanges(ValueError):
+    pass
+
+
+def draft_failure(stage, exc):
+    """Return only fixed diagnostic codes and messages, never worker or API text."""
+    if stage in ("checking_github", "rechecking_github"):
+        return (
+            "github_check_failed",
+            "I couldn't complete the GitHub access and review checks.",
+        )
+    if stage == "reading_sources":
+        return "source_read_failed", "I couldn't load the repository files for Pi."
+    if stage == "generating_changes":
+        if isinstance(exc, TimeoutError):
+            return (
+                "proposal_timeout",
+                f"Pi ran out of time preparing the draft. Try a smaller request (limit {PROPOSAL_TIMEOUT // 60} minutes).",
+            )
+        if isinstance(exc, ValueError):
+            return (
+                "invalid_proposal",
+                "Pi returned an unreadable draft. Try a smaller request.",
+            )
+        return (
+            "proposal_worker_failed",
+            "I couldn't get a complete response from the Pi worker.",
+        )
+    if stage == "validating_changes":
+        if isinstance(exc, NoChanges):
+            return (
+                "no_changes",
+                "Pi proposed no changes. Try specifying the feature and expected behavior.",
+            )
+        return (
+            "invalid_proposal",
+            "Pi's draft failed the file or syntax checks. Try a smaller request.",
+        )
+    if stage == "publishing_draft":
+        return (
+            "draft_publish_failed",
+            "I couldn't confirm publication. Check GitHub before retrying.",
+        )
+    return "draft_failed", "I couldn't prepare this draft."
+
+
 def editable(path):
     return path in {"listeners.toml", "README.md"} or bool(
         re.fullmatch(
@@ -27,6 +74,8 @@ def editable(path):
 
 
 def validate(edits, sources):
+    if edits == {}:
+        raise NoChanges("empty change")
     if not isinstance(edits, dict) or not 1 <= len(edits) <= 10:
         raise ValueError("expected 1 to 10 changed files")
     changes = {}
@@ -46,7 +95,7 @@ def validate(edits, sources):
                 tomllib.loads(content)
             changes[path] = content
     if not changes:
-        raise ValueError("empty change")
+        raise NoChanges("empty change")
     return changes
 
 
@@ -139,7 +188,7 @@ class GitHub:
         if (
             tree["truncated"]
             or not 0 < len(entries) <= 80
-            or sum(e.get("size", 0) for e in entries) > 200_000
+            or sum(e.get("size", 0) for e in entries) > 300_000
         ):
             raise ValueError("unexpected source tree")
         files = {}
@@ -150,12 +199,19 @@ class GitHub:
             files[entry["path"]] = base64.b64decode(blob["content"]).decode()
         return tree["sha"], files
 
-    def draft(self, request):
+    def draft(self, request, *, step=lambda stage: None):
+        step("checking_github")
         base = self.checked_base()
+        step("reading_sources")
         tree, files = self.snapshot(base)
-        edits = validate(ask_pi(request, files), files)
+        step("generating_changes")
+        proposal = ask_pi(request, files)
+        step("validating_changes")
+        edits = validate(proposal, files)
+        step("rechecking_github")
         if self.checked_base() != base:
             raise ApprovalRequired("main changed while drafting")
+        step("publishing_draft")
         entries = [
             {"path": p, "content": content, "type": "blob", "mode": "100644"}
             for p, content in edits.items()

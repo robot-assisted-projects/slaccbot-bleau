@@ -10,6 +10,7 @@ FROM base AS pi
 COPY --from=pi-install /opt/pi/ /opt/pi/
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 ENV PATH=/opt/pi/bin:$PATH
+COPY bleau/proposal_limits.py bleau/
 COPY workers/pi.py workers/http_worker.py workers/
 USER 10001:10001
 CMD ["python", "-m", "workers.pi"]
@@ -25,7 +26,7 @@ USER 10001:10001
 CMD ["python", "-m", "workers.media"]
 
 FROM base AS proxy
-COPY bleau/media_limits.py bleau/
+COPY bleau/media_limits.py bleau/proposal_limits.py bleau/
 COPY workers/proxy.py ./
 USER 10001:10001
 CMD ["python", "proxy.py"]

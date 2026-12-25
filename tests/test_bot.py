@@ -4,7 +4,7 @@ import unittest
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from bleau.bot import Bot
 from bleau.channels import MODIFICATIONS
@@ -235,7 +235,7 @@ class BotTest(BotFixture):
 
     def test_mention_to_draft_in_same_channel(self):
         self.send("<@BOT> improve this")
-        self.github.draft.assert_called_once_with("improve this")
+        self.github.draft.assert_called_once_with("improve this", step=ANY)
         posts = [c.kwargs for c in self.client.chat_postMessage.call_args_list]
         self.assertTrue(
             any(

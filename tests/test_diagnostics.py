@@ -3,7 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from bleau.channels import MODIFICATIONS, TROUBLESHOOTING
 from bleau.diagnostics import DAY, Context
@@ -225,7 +225,7 @@ class TroubleshootingTest(BotFixture):
             "15 seconds", self.client.chat_postMessage.call_args.kwargs["text"]
         )
         self.send("<@BOT> test request", "third", channel="CHANGE")
-        self.github.draft.assert_called_once_with("test request")
+        self.github.draft.assert_called_once_with("test request", step=ANY)
         self.explain.assert_called_once()
 
     def test_renamed_external_archived_or_duplicate_special_channel(self):

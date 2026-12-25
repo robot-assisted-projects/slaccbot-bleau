@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 
 from . import threads_preview
-from .changes import ApprovalRequired
+from .changes import ApprovalRequired, draft_failure
 from .channels import Channels
 from .diagnostics import Context
 from .listeners import decisions, twitter
@@ -262,7 +262,7 @@ class Bot:
     def draft(self, channel, thread, request, trace):
         trace.step("drafting")
         try:
-            link = self.github.draft(request)
+            link = self.github.draft(request, step=trace.step)
         except ApprovalRequired:
             trace.step("stopped", "failed", "approval_check_failed")
             post(
@@ -273,12 +273,13 @@ class Bot:
             )
             return
         except Exception as exc:
-            trace.step("stopped", "failed", "draft_failed")
+            reason, message = draft_failure(trace.stage, exc)
+            trace.step("stopped", "failed", reason)
             logger.error("Draft failed (%s)", type(exc).__name__)
             post(
                 self.client,
                 channel,
-                "I couldn’t prepare this draft. No changes were deployed.",
+                f"{message} No changes were deployed.",
                 thread,
             )
             return

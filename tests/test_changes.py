@@ -1,10 +1,19 @@
 import base64
 import json
+import subprocess
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bleau.changes import REPO, ApprovalRequired, GitHub, validate
+from bleau.proposal_limits import (
+    MODEL_TUNNEL_TIMEOUT,
+    PROPOSAL_CLIENT_TIMEOUT,
+    PROPOSAL_TIMEOUT,
+)
+from tests.test_bot import BotFixture
+from tests.test_streaming import local_worker
+from workers import pi
 
 
 class ChangesTest(unittest.TestCase):
@@ -189,3 +198,70 @@ class ChangesTest(unittest.TestCase):
     def test_never_executes_proposals(self):
         source = {"bleau/a.py": "raise Exception('do not run')"}
         self.assertEqual(validate(source, {}), source)
+
+    def test_source_limit_leaves_room_for_growth(self):
+        tree = self.api("/git/trees/base?recursive=1")
+        with patch.object(self.github, "api", return_value=tree) as api:
+            tree["tree"][0]["size"] = 300_001
+            with self.assertRaises(ValueError):
+                self.github.snapshot("base")
+            api.assert_called_once()
+            tree["tree"][0]["size"] = 210_000
+            api.side_effect = [tree, self.api("/git/blobs/example")]
+            self.assertIn("bleau/bot.py", self.github.snapshot("base")[1])
+
+
+class ProposalFailures(BotFixture):
+    def setUp(self):
+        super().setUp()
+        self.github = self.bot.github = GitHub("test")
+        self.github.checked_base = Mock(return_value="base")
+        self.github.snapshot = Mock(return_value=("tree", {"bleau/a.py": "x = 1"}))
+        self.github.api = Mock(side_effect=RuntimeError("secret"))
+
+    def test_worker_timeout_reaches_slack_without_request_or_error_text(self):
+        self.assertEqual(PROPOSAL_TIMEOUT, 3600)
+        self.assertGreater(MODEL_TUNNEL_TIMEOUT, PROPOSAL_TIMEOUT)
+        self.assertGreater(PROPOSAL_CLIENT_TIMEOUT, PROPOSAL_TIMEOUT)
+        with (
+            patch(
+                "workers.pi.invoke",
+                side_effect=subprocess.TimeoutExpired("secret", PROPOSAL_TIMEOUT),
+            ) as invoke,
+            local_worker(pi.propose) as factory,
+            self.assertLogs("bleau.bot", "ERROR") as logs,
+        ):
+            self.send("<@BOT> secret")
+        self.assertEqual(invoke.call_args.args[-1], PROPOSAL_TIMEOUT)
+        factory.assert_called_once_with("pi", 8080, timeout=PROPOSAL_CLIENT_TIMEOUT)
+        self.github.api.assert_not_called()
+        report = self.state.history.local("C")["recent"][0]
+        self.assertEqual(report["reason"], "proposal_timeout")
+        self.assertIn("generating_changes", report["steps_ms"])
+        self.assertNotIn("validating_changes", report["steps_ms"])
+        messages = str(self.client.chat_postMessage.call_args_list)
+        self.assertIn("ran out of time", messages)
+        self.assertNotIn("secret", messages + str(report) + str(logs.output))
+
+    def test_draft_failure_reasons_are_specific_and_sanitized(self):
+        for i, (proposal, reason) in enumerate(
+            [
+                ({}, "no_changes"),
+                ({"bleau/a.py": "x = ("}, "invalid_proposal"),
+                (RuntimeError("secret"), "proposal_worker_failed"),
+                ({"bleau/a.py": "x = 2"}, "draft_publish_failed"),
+            ]
+        ):
+            with (
+                self.subTest(reason=reason),
+                patch("bleau.changes.ask_pi", side_effect=[proposal]),
+                self.assertLogs("bleau.bot", "ERROR"),
+            ):
+                self.send("<@BOT> example", str(i), user=f"member{i}")
+                result = self.state.history.local("C")["recent"][0]
+                self.assertEqual(result["reason"], reason)
+                self.assertNotIn(
+                    "secret",
+                    str(result) + str(self.client.chat_postMessage.call_args_list),
+                )
+        self.github.api.assert_called_once()

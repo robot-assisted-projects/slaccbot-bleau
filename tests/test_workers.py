@@ -61,6 +61,7 @@ class WorkersTest(unittest.TestCase):
 
     def test_pi_receives_no_tools_or_production_secrets(self):
         with (
+            tempfile.TemporaryDirectory() as directory,
             patch.dict(
                 "os.environ",
                 {
@@ -73,13 +74,20 @@ class WorkersTest(unittest.TestCase):
             patch.object(Path, "read_text", return_value="model-only"),
             patch("workers.pi.run") as run,
         ):
-            pi.propose({"request": "change me"}, Path("/tmp"))
+            pi.propose({"request": "change me"}, Path(directory))
             flags = run.call_args.args[0]
             self.assertTrue(
                 {"--no-tools", "--no-mcp", "--no-extensions", "--no-session"}
                 <= set(flags)
             )
             env = run.call_args.kwargs["env"]
+            agent = Path(env["PI_CODING_AGENT_DIR"])
+            self.assertEqual(agent.parent, Path(directory))
+            with (agent / "settings.json").open() as settings:
+                self.assertGreater(
+                    json.load(settings)["httpIdleTimeoutMs"], 3600 * 1000
+                )
+            self.assertEqual(run.call_args.args[1], 3600)
             self.assertEqual(flags[flags.index("--provider") + 1], "deepseek")
             self.assertEqual(flags[flags.index("--model") + 1], "deepseek-v4-pro")
             self.assertEqual(flags[flags.index("--thinking") + 1], "high")
@@ -141,4 +149,5 @@ class WorkersTest(unittest.TestCase):
             self.assertIn("--no-session", args)
             self.assertNotIn("GITHUB_TOKEN", run.call_args.kwargs["env"])
             self.assertNotIn("nevermind", str(args))
-            self.assertLess(run.call_args.args[1], 55)
+            self.assertEqual(run.call_args.args[1], 45)
+            self.assertNotIn("PI_CODING_AGENT_DIR", run.call_args.kwargs["env"])

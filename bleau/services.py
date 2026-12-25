@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import BinaryIO
 
 from .media_limits import MAX_BYTES, WORKER_TIMEOUT
+from .proposal_limits import PROPOSAL_CLIENT_TIMEOUT
 
 
 @dataclass(frozen=True)
@@ -61,10 +62,15 @@ def worker_response(host, data, timeout):
         client.close()
 
 
-def request_worker(host, data, limit, timeout=240):
+def request_worker(host, data, limit, timeout):
     """Small, bounded Pi responses only."""
     with worker_response(host, data, timeout) as response:
         if response.status == 204:
+            if (
+                host == "pi"
+                and response.getheader("X-Bleau-Reason") == "proposal_timeout"
+            ):
+                raise TimeoutError("proposal timeout")
             return None
         if (
             response.status != 200
@@ -98,7 +104,12 @@ def fetch_video(url):
 
 
 def ask_pi(request, sources):
-    result = request_worker("pi", {"request": request, "sources": sources}, 128_000)
+    result = request_worker(
+        "pi",
+        {"request": request, "sources": sources},
+        128_000,
+        timeout=PROPOSAL_CLIENT_TIMEOUT,
+    )
     return json.loads(result)
 
 

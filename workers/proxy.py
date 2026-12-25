@@ -7,6 +7,7 @@ import re
 import socket
 
 from bleau.media_limits import DOWNLOAD_LIMIT
+from bleau.proposal_limits import MODEL_TUNNEL_TIMEOUT
 
 
 def public(address):
@@ -26,7 +27,9 @@ async def connect(reader, writer):
     upstream = None
     try:
         allowed = os.getenv("ONLY_HOST")
-        async with asyncio.timeout(210 if allowed else DOWNLOAD_LIMIT + 30):
+        async with asyncio.timeout(
+            MODEL_TUNNEL_TIMEOUT if allowed else DOWNLOAD_LIMIT + 30
+        ):
             request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 8)
             match = re.fullmatch(
                 rb"CONNECT ([a-zA-Z0-9.-]{1,253}):443 HTTP/1\.[01]",
