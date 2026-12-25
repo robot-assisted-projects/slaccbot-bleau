@@ -81,9 +81,12 @@ def request_worker(host, data, limit, timeout):
 
 
 @contextmanager
-def fetch_video(url):
+def fetch_video(url, *, threads=False):
     """Expose the validated MP4 while keeping its worker connection open."""
-    with worker_response("media", {"url": url}, WORKER_TIMEOUT) as response:
+    data = {"url": url}
+    if threads:
+        data["source"] = "threads"
+    with worker_response("media", data, WORKER_TIMEOUT) as response:
         if response.status == 204:
             raise MediaFailure(response.getheader("X-Bleau-Reason") or "no_video")
         if (

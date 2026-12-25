@@ -6,9 +6,10 @@ from slack_sdk.errors import SlackApiError
 
 from . import fxtwitter, twitter_messages
 from .services import fetch_video
-from .threads_media import open_video
 from .uploads import upload
 
+# Reserve two of Slack's 50 blocks for the post text and deletion hint.
+PHOTOS_PER_PAGE = 48
 HINT = "react with ❌ to delete this reply"
 THREAD_HINT = "react with :thread: to post the Twitter thread to this Slack thread"
 
@@ -30,52 +31,14 @@ class Replies:
         self.state = state
         self.bot_id = bot_id
 
-    def link(self, context, url, trace, preview=None, post_id=None, images=None):
+    def link(self, context, url, trace, post_id=None):
         trace.step("posting")
         safe = url.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         text = f"<{safe}>\n{HINT}"
         if post_id:
             text += f"\n{THREAD_HINT}"
-        image_blocks = [
-            {
-                "type": "image",
-                "image_url": image,
-                "alt_text": f"Photo from Threads post {index}",
-            }
-            for index, image in enumerate(images or (), 1)
-        ]
-
-        def blocks(include_images):
-            result = []
-            if preview:
-                result.append(
-                    {"type": "section", "text": {"type": "plain_text", "text": preview}}
-                )
-            if include_images:
-                result.extend(image_blocks)
-            if result:
-                result.append(
-                    {"type": "section", "text": {"type": "mrkdwn", "text": text}}
-                )
-                return result
-            return None
-
         channel = context.channel
-        try:
-            reply = post(
-                self.client, channel, text, context.thread, blocks=blocks(True)
-            )
-        except SlackApiError as exc:
-            try:
-                invalid = exc.response["error"] == "invalid_blocks"
-            except (KeyError, TypeError):
-                invalid = False
-            if image_blocks and invalid:
-                reply = post(
-                    self.client, channel, text, context.thread, blocks=blocks(False)
-                )
-            else:
-                raise
+        reply = post(self.client, channel, text, context.thread)
         ts = reply["ts"]
         self.state.save(channel, ts, twitter=(context, post_id) if post_id else None)
         if post_id:
@@ -85,6 +48,53 @@ class Replies:
                 # The link is already live and members can still react manually.
                 trace.step("reaction_failed")
         return ts
+
+    def threads_post(self, context, embed, trace):
+        trace.step("posting")
+        text = f"<{embed.url}>\n{HINT}"
+        first = None
+        for start in range(0, max(1, len(embed.images)), PHOTOS_PER_PAGE):
+            if start:
+                time.sleep(1)
+            photos = embed.images[start : start + PHOTOS_PER_PAGE]
+            blocks = []
+            if not start and embed.text:
+                blocks.append(
+                    {
+                        "type": "section",
+                        "text": {"type": "plain_text", "text": embed.text},
+                    }
+                )
+            blocks.extend(
+                {"type": "image", "image_url": url, "alt_text": f"Threads photo {i}"}
+                for i, url in enumerate(photos, start + 1)
+            )
+            if blocks:
+                blocks.append(
+                    {"type": "section", "text": {"type": "mrkdwn", "text": text}}
+                )
+            try:
+                reply = post(
+                    self.client, context.channel, text, context.thread, blocks=blocks
+                )
+            except SlackApiError as exc:
+                if not photos or exc.response["error"] != "invalid_blocks":
+                    raise
+                trace.metrics["images_failed"] += len(photos)
+                if start:
+                    continue
+                # Preserve the original text and link when Slack rejects a photo.
+                fallback = [b for b in blocks if b["type"] != "image"]
+                reply = post(
+                    self.client, context.channel, text, context.thread, blocks=fallback
+                )
+            self.state.save(context.channel, reply["ts"])
+            first = first or reply["ts"]
+        return first
+
+    def media_notice(self, context, message):
+        reply = post(self.client, context.channel, f"{message}\n{HINT}", context.thread)
+        self.state.save(context.channel, reply["ts"])
 
     def twitter_thread(self, context, source_ts, post_id, trace):
         channel, thread = context.channel, context.thread
@@ -145,17 +155,10 @@ class Replies:
         ts = next((e["ts"] for e in entries if e.get("thread_ts") == thread), None)
         self.state.save(channel, ts, uploaded["id"])
 
-    def video(self, channel, thread, url, trace):
+    def video(self, channel, thread, url, trace, *, threads=False):
         trace.step("downloading")
-        with fetch_video(url) as media:
-            uploaded = upload(self.client, media, channel, thread, HINT, trace)
-        trace.step("shared")
-        self._save_upload(channel, thread, uploaded)
-        return uploaded["id"]
-
-    def threads_video(self, channel, thread, url, trace):
-        trace.step("downloading")
-        with open_video(url) as media:
+        stream = fetch_video(url, threads=True) if threads else fetch_video(url)
+        with stream as media:
             uploaded = upload(self.client, media, channel, thread, HINT, trace)
         trace.step("shared")
         self._save_upload(channel, thread, uploaded)

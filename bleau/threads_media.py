@@ -1,25 +1,9 @@
-"""Validate and stream original-post Threads media without exposing credentials."""
+"""Shared validation for public Threads image and video URLs."""
 
 import re
-import ssl
-from contextlib import contextmanager
-from http.client import HTTPException, HTTPSConnection
 from urllib.parse import urlsplit
 
-from .media_limits import MAX_BYTES
-from .services import MediaFailure, VideoStream
-
-MAX_IMAGES = 10
-MAX_VIDEOS = 2
-MAX_URL = 2048
-SOURCE_TIMEOUT = 30
-PROXY_HOST = "proxy"
-PROXY_PORT = 8080
-HEADERS = {
-    "User-Agent": "Slaccbot-Bleau/1.0",
-    "Accept": "video/mp4",
-    "Accept-Encoding": "identity",
-}
+MAX_URL = 3000  # Slack image block limit
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 DOMAINS = ("cdninstagram.com", "fbcdn.net")
 
@@ -60,41 +44,3 @@ def media_url(raw):
     if url.netloc.lower() != host or not _host_allowed(host):
         return None
     return raw
-
-
-@contextmanager
-def open_video(raw):
-    """Stream one allowlisted MP4 through the public-only CONNECT proxy."""
-    url = media_url(raw)
-    if not url:
-        raise MediaFailure("download_failed")
-    target = urlsplit(url)
-    host = target.hostname
-    path = target._replace(scheme="", netloc="", fragment="").geturl()
-    conn = HTTPSConnection(PROXY_HOST, PROXY_PORT, timeout=SOURCE_TIMEOUT)
-    try:
-        conn.set_tunnel(host, 443)
-        conn.request("GET", path, headers=HEADERS)
-        with conn.getresponse() as response:
-            if response.status != 200:
-                raise MediaFailure("download_failed")
-            if response.getheader("Transfer-Encoding"):
-                raise MediaFailure("download_failed")
-            content_type = (response.getheader("Content-Type") or "").split(";")[0]
-            if content_type.strip().lower() != "video/mp4":
-                raise MediaFailure("download_failed")
-            declared = response.getheader("Content-Length", "")
-            if not declared.isascii() or not declared.isdigit():
-                raise MediaFailure("download_failed")
-            size = int(declared)
-            if size <= 0:
-                raise MediaFailure("download_failed")
-            if size > MAX_BYTES:
-                raise MediaFailure("too_large")
-            yield VideoStream(size, response)
-    except MediaFailure:
-        raise
-    except (OSError, HTTPException, ValueError, ssl.SSLError):
-        raise MediaFailure("download_failed") from None
-    finally:
-        conn.close()

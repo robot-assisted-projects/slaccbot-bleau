@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 
 from .links import parse
 from .listeners.threads import HOST, SHARE, embed
-from .threads_media import MAX_IMAGES, MAX_VIDEOS, media_url
+from .threads_media import media_url
 
 HEADERS = {"User-Agent": "Slaccbot-Bleau/1.0", "Accept": "text/html"}
 MAX_HTML = 256 * 1024
@@ -36,6 +36,7 @@ class Embed:
     text: str | None = None
     images: tuple[str, ...] = ()
     videos: tuple[str, ...] = ()
+    unavailable: int = 0
 
 
 class PostText(HTMLParser):
@@ -55,10 +56,11 @@ class PostText(HTMLParser):
         self.stack = []
         self.media_depth = 0
         self.video_depth = 0
-        self.images = []
-        self.videos = []
-        self._seen_images = set()
-        self._seen_videos = set()
+        self.video_selected = False
+        self.unavailable = 0
+        # Keep the first appearance of each CDN URL in document order.
+        self.images = {}
+        self.videos = {}
 
     def _finish_field(self):
         if self.field == "body":
@@ -85,14 +87,19 @@ class PostText(HTMLParser):
                 return True
         return False
 
-    def _add_media(self, collection, seen, raw, limit):
-        if len(collection) >= limit:
+    def _select_video(self, attributes):
+        # The sources of a single <video> are alternate encodings of one clip.
+        mime = (attributes.get("type") or "").split(";")[0].strip().lower()
+        if self.video_selected or mime not in ("", "video/mp4"):
             return
-        url = media_url(raw)
-        if not url or url in seen:
-            return
-        seen.add(url)
-        collection.append(url)
+        if url := media_url(attributes.get("src")):
+            self.video_selected = True
+            self.videos[url] = None
+
+    def _end_video(self):
+        if not self.video_selected:
+            self.unavailable += 1
+        self.video_depth -= 1
 
     def _start(self, tag, attrs, self_closing=False):
         if self.stopped:
@@ -129,23 +136,28 @@ class PostText(HTMLParser):
         if tag == "video" and self.media_depth > 0:
             video_started = True
             self.video_depth += 1
+            self.video_selected = False
+            self._select_video(attributes)
+        elif tag == "source" and self.video_depth:
+            self._select_video(attributes)
         if tag == "br" and self.field == "body":
             self.body += "\n"
-        if tag == "img" and self.media_depth > 0 and not self._is_icon(classes):
+        if (
+            tag == "img"
+            and self.media_depth
+            and not self.video_depth
+            and not self._is_icon(classes)
+        ):
             src = attributes.get("src")
             if not (isinstance(src, str) and ".svg" in src.lower()):
-                self._add_media(self.images, self._seen_images, src, MAX_IMAGES)
-        if tag == "video" and self.media_depth > 0:
-            self._add_media(
-                self.videos, self._seen_videos, attributes.get("src"), MAX_VIDEOS
-            )
-        if tag == "source" and self.video_depth > 0 and self.media_depth > 0:
-            self._add_media(
-                self.videos, self._seen_videos, attributes.get("src"), MAX_VIDEOS
-            )
-        if self_closing:
+                url = media_url(src)
+                if not url:
+                    self.unavailable += 1
+                else:
+                    self.images[url] = None
+        if self_closing or tag in VOID:
             if video_started:
-                self.video_depth -= 1
+                self._end_video()
             if media_started:
                 self.media_depth -= 1
             if (
@@ -155,8 +167,7 @@ class PostText(HTMLParser):
             ):
                 self._finish_field()
             return
-        if tag not in VOID:
-            self.stack.append((tag, media_started, video_started))
+        self.stack.append((tag, media_started, video_started))
 
     def handle_starttag(self, tag, attrs):
         self._start(tag, attrs)
@@ -170,7 +181,7 @@ class PostText(HTMLParser):
         while self.stack:
             name, media_started, video_started = self.stack.pop()
             if video_started:
-                self.video_depth -= 1
+                self._end_video()
             if media_started:
                 self.media_depth -= 1
             if name == tag:
@@ -232,6 +243,7 @@ def read_post(url):
                 post.preview(),
                 tuple(post.images),
                 tuple(post.videos),
+                post.unavailable,
             )
     except (OSError, HTTPException, ValueError):
         pass

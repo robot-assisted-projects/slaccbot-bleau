@@ -21,9 +21,15 @@ reaction_failed means the bot could not add the emoji. Add it manually.
 For thread_unavailable, remove and add the reaction to retry. partial_thread
 means Slack received only some replies. Threads supports threads.com and
 threads.net /@handle/post/, /t/ and /share/ links. It reads the public embed
-without signing in. preview_ready means the reply includes post text, link_only
-means only an embed link was available. A successful reply does not guarantee
-the post is public or still available. threads_share_unresolved means no post
+without signing in. preview_ready means the reply includes post text, media_only
+means photos or videos without text, and link_only means only the link was available.
+Threads photos display inline. Each Threads carousel uses one media queue slot
+for its videos. The worker downloads direct Meta CDN MP4s and checks size and
+video streams. Each threads_video record covers one clip. partial_media means
+the preview posted but some media was unavailable or delivery was unconfirmed.
+Check the individual clips and images_failed. queue_full can leave only the preview.
+A successful reply does not guarantee the post is public or still available.
+threads_share_unresolved means no post
 address could be obtained from the share link. Video requires a supported individual
 post URL (YouTube, Instagram, TikTok, native Reddit video, Vimeo, Dailymotion,
 Streamable, Twitch clips/videos, Facebook). No generic websites or playlists.

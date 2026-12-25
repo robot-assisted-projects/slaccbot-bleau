@@ -8,14 +8,16 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | --- | --- |
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
 | Twitter or X link | The corresponding xnotme.com URL. On post links, click the bot’s 🧵 reaction to read the Twitter thread in Slack. |
-| Public Threads post | The post text when available and a link to the Threads embed. You can read the preview in Slack without a Threads account. |
+| Public Threads post | The public embed link and available text, photos and videos. You can read the preview in Slack without a Threads account. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
 
 For Twitter/X posts, Slaccbot adds 🧵 (`:thread:`) to its own link reply. Only a member’s reaction starts the lookup. You can also add 🧵 manually if the bot couldn’t add it. Slaccbot sends numeric post IDs to [FxTwitter](https://docs.fxembed.com/api/twitter/operations/2threadid/) and posts the author’s connected public posts in order, with photos when available. It links to videos on X. Several people can click without creating duplicate copies.
 
 FxTwitter can return incomplete threads. Private or deleted posts may be unavailable. If the lookup fails, remove and re-add your reaction to retry. Longer threads split across up to four Slack replies, each with its own ❌ control. The Slack copy is a snapshot and does not follow later edits or deletions on X.
 
-The Threads listener recognizes `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It drops query strings and fragments and contacts only www.threads.com, without cookies or credentials. For short share links it asks Threads for the post address first. If Threads cannot resolve the share, the bot skips it. If the embed has no readable text, the bot replies with the embed link alone. Private or deleted posts may be unavailable. The preview covers the individual post, without the discussion below it.
+The Threads listener recognizes `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It removes tracking parameters and reads the public embed from www.threads.com without cookies or credentials. For short share links it asks Threads for the post address first. If Threads cannot resolve the share, the bot skips it. Private or deleted posts may be unavailable. The preview covers the original post and excludes quoted posts and replies.
+
+Slack displays photos from Meta's CDN inline. Long galleries split across replies. The media worker downloads each distinct MP4 from cdninstagram.com or fbcdn.net through the proxy, checks the 500 MB limit and verifies the video stream with ffprobe. Videos arrive separately in the same Slack thread. If a transfer fails, the bot keeps the preview, tries the remaining clips and reports missing media. Signed media links can expire. Only the embed link appears when Threads supplies no usable text or media.
 
 Each listener reply includes “react with ❌ to delete this reply”. Anyone can react with that `:x:` emoji. The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
 
