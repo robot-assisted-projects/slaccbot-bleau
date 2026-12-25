@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Slaccbot Bleau main for updates every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

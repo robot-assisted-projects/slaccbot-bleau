@@ -5,7 +5,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 
-from . import threads_preview
+from . import activity, threads_preview
 from .changes import ApprovalRequired, draft_failure
 from .channels import Channels
 from .diagnostics import Context
@@ -30,15 +30,26 @@ class Queue:
             logger.warning("Queue full for %s", fn.__name__)
             return False
 
-        def task():
+        # Claim before submission so queued jobs and transfers between pools
+        # are counted even when all worker threads are busy.
+        def task(work):
             try:
                 fn(*args)
             except Exception as exc:
                 logger.error("%s failed (%s)", fn.__name__, type(exc).__name__)
             finally:
                 self.slots.release()
+                work.close()
 
-        self.pool.submit(task)
+        work = None
+        try:
+            work = activity.claim()
+            self.pool.submit(task, work)
+        except BaseException:
+            if work is not None:
+                work.close()
+            self.slots.release()
+            raise
         return True
 
 

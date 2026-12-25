@@ -1,0 +1,19 @@
+[Unit]
+Description=Test and deploy Slaccbot Bleau from main
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+StateDirectory=slaccbot-bleau-deploy
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/slaccbot-bleau-deploy
+Environment=HOME=/var/lib/slaccbot-bleau-deploy GIT_TERMINAL_PROMPT=0 PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/slaccbot-bleau/deploy.py
+TimeoutStartSec=30min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only

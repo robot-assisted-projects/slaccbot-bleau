@@ -122,6 +122,37 @@ Keep the default rules above until you have a separate credential for direct mai
 
 To revoke direct pushes, remove the deploy key exception and delete the maintenance key from GitHub. The original Slack review workflow continues with an empty bypass list.
 
+## Automatic deployment on the trusted server
+
+Once enabled, merging into `main` is the last manual step for an approved PR. Direct pushes to `main` also trigger deployment. Drafts, reviews and pushes to other branches have no effect. Only the newest tip is needed if several pushes arrive together.
+
+The systemd timer checks the public repository every minute using a separate bare repository. It builds from a Git archive and tests the candidate in a disposable container with no network, host mounts or credentials. It checks for a newer tip before switching. Only services whose image IDs changed are replaced. A failed build or test leaves the running containers alone.
+
+The bot holds a shared lock for event dispatch and for each queued or active job, including Pi requests and uploads. The updater waits for a quiet interval and takes an exclusive lock for the switch. On the first upgrade from an older bot, it checks recent activity, pending diagnostics and worker availability. Replacing the bot briefly reconnects Slack. After a switch, the updater checks the running images, Slack connection and worker ports. A failed switch restores the previous images and holds that revision to avoid a restart loop. Image rollback preserves the state volume and does not reverse database schema changes.
+
+### Install or update the timer
+
+This service targets the existing six-service Compose installation in `/home/codex/slaccbot_blue`. It uses the existing `.env` and secret files. Review the updater, unit files and Compose permissions before installing them as root. Those host files stay pinned to their installed copies. Reinstall them explicitly when changing the deployment service or Compose configuration. The bot has no Docker socket or deployment key.
+
+```sh
+sudo install -d -m 0755 /usr/local/libexec/slaccbot-bleau
+sudo install -m 0644 deploy/deploy.py compose.yaml compose.pi.yaml /usr/local/libexec/slaccbot-bleau/
+sudo install -m 0644 deploy/slaccbot-bleau-deploy.service deploy/slaccbot-bleau-deploy.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now slaccbot-bleau-deploy.timer
+```
+
+Inspect the last deployment or check for updates immediately with the following commands.
+
+```sh
+sudo systemctl list-timers slaccbot-bleau-deploy.timer
+sudo journalctl -u slaccbot-bleau-deploy.service -n 40 --no-pager
+sudo cat /var/lib/slaccbot-bleau-deploy/deployed
+sudo systemctl start slaccbot-bleau-deploy.service
+```
+
+To pause future checks, run `sudo systemctl disable --now slaccbot-bleau-deploy.timer` and let any in-progress service finish. A new commit retries after a rollback. To retry the same revision after correcting an external problem, move the `failed` file out of `/var/lib/slaccbot-bleau-deploy/` while the timer is paused, then enable the timer again.
+
 ## Operating limits and isolation
 
 - [listeners.toml](listeners.toml) contains separate, initially empty `channels` and `users` exclusion lists for each listener. Use Slack IDs. Rebuild the bot after changes. The publisher list is a heuristic. Free articles can match, unknown publishers can be missed, and a snapshot may not exist.
@@ -148,6 +179,6 @@ git fetch origin refs/pull/42/head
 bash scripts/test-proposal.sh FETCH_HEAD
 ```
 
-The script streams a Git archive into an unprivileged container with [networking disabled](https://docs.docker.com/engine/network/drivers/none/), a temporary filesystem, no host mounts and a 60-second timeout. Treat test results from untrusted code as advisory. Deployment is a separate manual rebuild from reviewed `main`.
+The script streams a Git archive into an unprivileged container with [networking disabled](https://docs.docker.com/engine/network/drivers/none/), a temporary filesystem, no host mounts and a 60-second timeout. Treat test results from untrusted code as advisory. On servers with the automatic deployment timer, merging into `main` schedules a deployment. Other installations require a manual rebuild.
 
 To add a listener, put its URL matcher in [bleau/listeners](bleau/listeners), register it in [the listener list](bleau/listeners/__init__.py), add its exclusions in [listeners.toml](listeners.toml) and test it. Slack transport, deletion, download processing and PR publishing live in separate modules.

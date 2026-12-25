@@ -11,6 +11,7 @@ from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
 from slack_sdk.socket_mode import SocketModeClient
 from slack_sdk.socket_mode.response import SocketModeResponse
 
+from . import activity
 from .bot import Bot
 from .changes import GitHub
 from .state import State
@@ -48,17 +49,21 @@ def main():
     socket = SocketModeClient(app_token=secret("slack_app"), web_client=client)
 
     def receive(connection, request):
-        connection.send_socket_mode_response(
-            SocketModeResponse(envelope_id=request.envelope_id)
-        )
-        if request.type == "events_api":
-            try:
-                bot.handle(request.payload)
-            except Exception:
-                state.history.service("event_dispatch", "failed")
-                raise
+        # A deployer that already holds the exclusive lock must not see a
+        # freshly acknowledged event disappear during container replacement.
+        with activity.claim():
+            connection.send_socket_mode_response(
+                SocketModeResponse(envelope_id=request.envelope_id)
+            )
+            if request.type == "events_api":
+                try:
+                    bot.handle(request.payload)
+                except Exception:
+                    state.history.service("event_dispatch", "failed")
+                    raise
 
     socket.socket_mode_request_listeners.append(receive)
+    activity.connected(False)
     socket.connect()
     state.history.service("socket_connected", "success")
     logger.info("Connected to Slack Socket Mode")
@@ -66,6 +71,7 @@ def main():
     next_sync = 0
     while True:
         current = socket.is_connected()
+        activity.connected(current)
         if current != connected:
             state.history.service(
                 "socket_connected", "success" if current else "failed"
@@ -73,7 +79,8 @@ def main():
             connected = current
         if time.monotonic() >= next_sync:
             try:
-                bot.subscribe()
+                with activity.claim():
+                    bot.subscribe()
                 state.history.service("channel_sync", "success")
             except Exception as exc:
                 state.history.service("channel_sync", "failed")
