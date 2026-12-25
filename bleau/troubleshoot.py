@@ -154,6 +154,8 @@ class Troubleshooter:
             if reply and len(reply) <= 2500 and not reply.startswith("UPLOAD_"):
                 return reply
             reason = "invalid_model_answer"
+        except TimeoutError:
+            reason = "support_timeout"
         except Exception:
             reason = "model_unavailable"
         self.state.history.start(context, "support").step("fallback", "failed", reason)

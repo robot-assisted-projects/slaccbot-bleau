@@ -89,7 +89,7 @@ gh api --method POST repos/robot-assisted-projects/slaccbot-bleau/rulesets --inp
 ```
 
 2. Keep [CODEOWNERS](.github/CODEOWNERS) on `main` with only `* @fine-fiddle`. That account must retain write access. Other reviewers can comment or submit reviews, but only @fine-fiddle can satisfy the [required owner approval](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners). Mark the draft ready for review before approval. Admins can change repository settings.
-3. As **robot-assistant**, issue a fine-grained GitHub token restricted to this repository with **Contents** and **Pull requests** read/write, plus default metadata read. Do not grant administration or workflow permissions. Create a dedicated DeepSeek API key for Pi. The Pi workers use the [DeepSeek API](https://api-docs.deepseek.com/quick_start/pricing/) and default to `deepseek-flash`. Proposals use high reasoning and troubleshooting requests use thinking off. This alias follows the current Flash release.
+3. As **robot-assistant**, issue a fine-grained GitHub token restricted to this repository with **Contents** and **Pull requests** read/write, plus default metadata read. Do not grant administration or workflow permissions. Create a dedicated DeepSeek API key for Pi. The Pi workers use the [DeepSeek API](https://api-docs.deepseek.com/quick_start/pricing/) and default to `deepseek-flash`. This alias follows the current Flash release. Both proposals and troubleshooting use high reasoning.
 4. Enter the two new secrets, skipping existing values. Start the combined stack.
 
 ```sh
@@ -105,7 +105,9 @@ docker compose -f compose.yaml -f compose.pi.yaml up -d --no-deps --force-recrea
 
 The bot checks the robot identity, owner file, owner access and [active rules on main](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) before asking Pi and again before publishing. It pauses if GitHub hides the bypass list, if the robot has an exception or if an unrecognized exception is present. The bot creates a fresh `bleau/` branch and a draft PR. It never approves, merges, restarts or deploys proposals. Requests are limited to 3,000 characters, one per member every five minutes and twelve per hour overall.
 
-Pi has up to one hour to generate each proposal, in addition to queue time and GitHub checks. It handles one proposal at a time. Troubleshooting uses a separate worker with a 45-second limit. The bot accepts up to 80 editable source files totaling 300,000 bytes. If drafting fails, Slack reports the failed step. Diagnostics record stage timings and a fixed reason without storing the request or generated code. If publication is uncertain, check GitHub before retrying.
+Pi has up to one hour to generate each proposal, in addition to queue time and GitHub checks. It handles one proposal at a time. The bot accepts up to 80 editable source files totaling 300,000 bytes. If drafting fails, Slack reports the failed step. Diagnostics record stage timings and a fixed reason without storing the request or generated code. If publication is uncertain, check GitHub before retrying.
+
+A separate troubleshooting worker handles one question at a time. It has up to ten minutes per answer once generation starts. If it times out, the bot returns a local summary and records `support_timeout`.
 
 ### Optional direct pushes from the trusted host
 

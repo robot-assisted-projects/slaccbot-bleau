@@ -264,6 +264,15 @@ class TroubleshootingTest(BotFixture):
         self.assertIn("no recorded activity", reply)
         self.assertNotIn("sensitive", reply)
 
+    def test_support_timeout_keeps_local_summary_and_records_reason(self):
+        self.explain.side_effect = TimeoutError("sensitive")
+        self.send("<@BOT> why?", thread_ts="parent")
+        reply = self.client.chat_postMessage.call_args.kwargs["text"]
+        self.assertIn("automatic summary", reply)
+        record = self.state.history.local("C", "parent")["recent"][0]
+        self.assertEqual(record["reason"], "support_timeout")
+        self.assertNotIn("sensitive", reply + str(record))
+
     def test_listener_decisions_contain_only_labels(self):
         self.bot.settings["archive"]["users"] = ["user"]
         self.bot.media = Mock()

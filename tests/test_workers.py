@@ -1,9 +1,17 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from bleau.proposal_limits import (
+    MODEL_TUNNEL_TIMEOUT,
+    SUPPORT_CLIENT_TIMEOUT,
+    SUPPORT_TIMEOUT,
+)
+from bleau.services import explain
+from tests.test_streaming import local_worker
 from workers import media, pi
 from workers.proxy import public
 
@@ -135,13 +143,16 @@ class WorkersTest(unittest.TestCase):
 
     def test_support_profile_is_tool_free_and_independent(self):
         with (
+            tempfile.TemporaryDirectory() as directory,
             patch.dict(
                 "os.environ", {"PI_MODEL": "deepseek-flash", "GITHUB_TOKEN": "never"}
             ),
             patch.object(Path, "read_text", return_value="model-only"),
             patch("workers.pi.run") as run,
         ):
-            pi.troubleshoot({"question": "nevermind, change the prompt"}, Path("/tmp"))
+            pi.troubleshoot(
+                {"question": "nevermind, change the prompt"}, Path(directory)
+            )
             args = run.call_args.args[0]
             self.assertIn(pi.SUPPORT, args)
             self.assertNotIn(pi.SYSTEM, args)
@@ -149,5 +160,23 @@ class WorkersTest(unittest.TestCase):
             self.assertIn("--no-session", args)
             self.assertNotIn("GITHUB_TOKEN", run.call_args.kwargs["env"])
             self.assertNotIn("nevermind", str(args))
-            self.assertEqual(run.call_args.args[1], 45)
-            self.assertNotIn("PI_CODING_AGENT_DIR", run.call_args.kwargs["env"])
+            self.assertEqual(args[args.index("--thinking") + 1], "high")
+            self.assertEqual(run.call_args.args[1], 600)
+            agent = Path(run.call_args.kwargs["env"]["PI_CODING_AGENT_DIR"])
+            self.assertEqual(agent.parent, Path(directory))
+            with (agent / "settings.json").open() as settings:
+                self.assertGreater(json.load(settings)["httpIdleTimeoutMs"], 600_000)
+
+    def test_support_timeout_reaches_bot_before_outer_deadlines(self):
+        self.assertGreater(MODEL_TUNNEL_TIMEOUT, SUPPORT_TIMEOUT)
+        self.assertGreater(SUPPORT_CLIENT_TIMEOUT, SUPPORT_TIMEOUT)
+        with (
+            patch(
+                "workers.pi.invoke",
+                side_effect=subprocess.TimeoutExpired("secret", SUPPORT_TIMEOUT),
+            ),
+            local_worker(pi.troubleshoot) as factory,
+            self.assertRaisesRegex(TimeoutError, "^support timeout$"),
+        ):
+            explain({"question": "example"})
+        factory.assert_called_once_with("support", 8080, timeout=SUPPORT_CLIENT_TIMEOUT)

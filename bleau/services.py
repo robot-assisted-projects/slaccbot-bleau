@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import BinaryIO
 
 from .media_limits import MAX_BYTES, WORKER_TIMEOUT
-from .proposal_limits import PROPOSAL_CLIENT_TIMEOUT
+from .proposal_limits import PROPOSAL_CLIENT_TIMEOUT, SUPPORT_CLIENT_TIMEOUT
 
 
 @dataclass(frozen=True)
@@ -66,11 +66,11 @@ def request_worker(host, data, limit, timeout):
     """Small, bounded Pi responses only."""
     with worker_response(host, data, timeout) as response:
         if response.status == 204:
-            if (
-                host == "pi"
-                and response.getheader("X-Bleau-Reason") == "proposal_timeout"
-            ):
+            reason = response.getheader("X-Bleau-Reason")
+            if host == "pi" and reason == "proposal_timeout":
                 raise TimeoutError("proposal timeout")
+            if host == "support" and reason == "support_timeout":
+                raise TimeoutError("support timeout")
             return None
         if (
             response.status != 200
@@ -114,5 +114,5 @@ def ask_pi(request, sources):
 
 
 def explain(evidence):
-    result = request_worker("support", evidence, 16_384, timeout=55)
+    result = request_worker("support", evidence, 16_384, timeout=SUPPORT_CLIENT_TIMEOUT)
     return result.decode().strip() if result else ""

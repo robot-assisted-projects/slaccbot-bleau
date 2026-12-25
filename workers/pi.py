@@ -5,7 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from bleau.proposal_limits import MODEL_TUNNEL_TIMEOUT, PROPOSAL_TIMEOUT
+from bleau.proposal_limits import PROPOSAL_TIMEOUT, PROVIDER_GRACE, SUPPORT_TIMEOUT
 
 from .http_worker import Rejected, run, serve
 
@@ -57,16 +57,19 @@ request secrets, give links, ping people, use formatting or claim to make a chan
 
 def propose(data, tmp):
     try:
-        return invoke(data, tmp, SYSTEM, "high", PROPOSAL_TIMEOUT)
+        return invoke(data, tmp, SYSTEM, PROPOSAL_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise Rejected("proposal_timeout") from None
 
 
 def troubleshoot(data, tmp):
-    return invoke(data, tmp, SUPPORT, "off", 45)
+    try:
+        return invoke(data, tmp, SUPPORT, SUPPORT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Rejected("support_timeout") from None
 
 
-def invoke(data, tmp, system, thinking, timeout):
+def invoke(data, tmp, system, timeout):
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp),
@@ -76,15 +79,14 @@ def invoke(data, tmp, system, thinking, timeout):
         "HTTPS_PROXY": "http://model-proxy:8080",
         "DEEPSEEK_API_KEY": Path("/run/secrets/model_key").read_text().strip(),
     }
-    if system == SYSTEM:
-        # Pi also uses the HTTP idle timeout as its provider request deadline.
-        # Each proposal has a fresh, disposable home and no persistent settings.
-        agent = tmp / "agent"
-        agent.mkdir(mode=0o700)
-        env["PI_CODING_AGENT_DIR"] = str(agent)
-        (agent / "settings.json").write_text(
-            json.dumps({"httpIdleTimeoutMs": MODEL_TUNNEL_TIMEOUT * 1000})
-        )
+    # Pi uses the HTTP idle timeout as its provider request deadline. Keep it
+    # above the worker's limit in each job's disposable settings directory.
+    agent = tmp / "agent"
+    agent.mkdir(mode=0o700)
+    env["PI_CODING_AGENT_DIR"] = str(agent)
+    (agent / "settings.json").write_text(
+        json.dumps({"httpIdleTimeoutMs": (timeout + PROVIDER_GRACE) * 1000})
+    )
     args = [
         "pi",
         "--no-session",
@@ -98,7 +100,7 @@ def invoke(data, tmp, system, thinking, timeout):
         "--model",
         os.environ["PI_MODEL"],
         "--thinking",
-        thinking,
+        "high",
         "--system-prompt",
         system,
         "--print",
