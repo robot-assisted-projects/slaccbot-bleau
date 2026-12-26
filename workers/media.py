@@ -104,21 +104,25 @@ def failure_reason(errors):
 
 def download(data, tmp):
     try:
-        threads = data.get("source") == "threads"
-        if threads:
+        source = data.get("source")
+        direct_source = source if source in ("threads", "twitter") else None
+        raw = data.get("url")
+        url = parse(raw) if isinstance(raw, str) else None
+        if direct_source or (url and url.netloc == "video.twimg.com"):
             path = tmp / "clip.mp4"
-            download_mp4(data["url"], path)
-        else:
-            path = _download(data, tmp)
-            if path is None:
-                return None
-        return _validated(path, require_mp4=threads)
+            download_mp4(raw, path, source=direct_source or "twitter")
+            return _validated(path, require_mp4=True)
+        path = _download(data, tmp)
+        if path is None:
+            return None
+        return _validated(path, require_mp4=False)
     except (subprocess.TimeoutExpired, TimeoutError):
         raise Rejected("timeout") from None
 
 
 def _download(data, tmp):
-    url = parse(data["url"])
+    raw = data.get("url")
+    url = parse(raw) if isinstance(raw, str) else None
     if not url or url.scheme != "https" or not (site := video_site(url)):
         return None
     target = reddit_post(url) if site == "reddit" else url.geturl()

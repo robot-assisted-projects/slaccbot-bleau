@@ -4,14 +4,15 @@ import time
 
 from slack_sdk.errors import SlackApiError
 
-from . import fxtwitter, twitter_messages
-from .services import fetch_video
-from .uploads import upload
+from . import fxtwitter, twitter_messages, twitter_videos
+from .services import MediaFailure, fetch_video
+from .uploads import UploadFailed, upload
 
 # Reserve two of Slack's 50 blocks for the post text and deletion hint.
 PHOTOS_PER_PAGE = 48
 HINT = "react with ❌ to delete this reply"
 THREAD_HINT = "react with :thread: to post the Twitter thread to this Slack thread"
+TV_HINT = "react with :tv: to download videos from this Twitter thread"
 
 
 def post(client, channel, text, thread=None, *, blocks=None):
@@ -36,17 +37,21 @@ class Replies:
         safe = url.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         text = f"<{safe}>\n{HINT}"
         if post_id:
-            text += f"\n{THREAD_HINT}"
+            text += f"\n{THREAD_HINT}\n{TV_HINT}"
         channel = context.channel
         reply = post(self.client, channel, text, context.thread)
         ts = reply["ts"]
         self.state.save(channel, ts, twitter=(context, post_id) if post_id else None)
         if post_id:
-            try:
-                self.client.reactions_add(channel=channel, timestamp=ts, name="thread")
-            except Exception:
-                # The link is already live and members can still react manually.
-                trace.step("reaction_failed")
+            for name, stage in (
+                ("thread", "reaction_failed"),
+                ("tv", "tv_reaction_failed"),
+            ):
+                try:
+                    self.client.reactions_add(channel=channel, timestamp=ts, name=name)
+                except Exception:
+                    # The link is already live and members can still react manually.
+                    trace.step(stage)
         return ts
 
     def threads_post(self, context, embed, trace):
@@ -136,6 +141,142 @@ class Replies:
         finally:
             self.state.release_twitter(channel, source_ts)
 
+    def twitter_tv(self, context, source_ts, post_id, trace):
+        channel, thread = context.channel, context.thread
+        first = None
+        try:
+            if not self.state.lookup(channel, source_ts):
+                trace.step("stopped", "skipped", "source_deleted")
+                return
+            progress = self.state.twitter_tv_progress(channel, source_ts)
+            clips = {}
+            # A pending Slack share can be checked without contacting FxTwitter.
+            if not progress or any(not done and not file for _, file, done in progress):
+                trace.step("fetching_thread")
+                posts = fxtwitter.read(post_id)
+                if not self.state.lookup(channel, source_ts):
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
+                if not posts and not progress:
+                    self.media_notice(
+                        context,
+                        "I couldn’t retrieve this Twitter thread. Try removing and "
+                        "adding 📺 again later, or use the xnotme link above.",
+                    )
+                    trace.step("stopped", "failed", "thread_unavailable")
+                    return
+                clips = twitter_videos.clips(posts or [])
+                if not progress and not clips:
+                    self.media_notice(
+                        context,
+                        "I didn't find any downloadable videos in this Twitter thread.",
+                    )
+                    self.state.consume_twitter_tv(channel, source_ts)
+                    trace.step("stopped", "skipped", "no_videos")
+                    return
+                if not progress:
+                    progress = self.state.twitter_tv_progress(channel, source_ts, clips)
+
+            trace.metrics.update(
+                videos_requested=len(progress),
+                videos_uploaded=sum(done for _, _, done in progress),
+            )
+            trace.step("posting")
+            for index, (clip, outstanding, done) in enumerate(progress, 1):
+                if not self.state.lookup(channel, source_ts):
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
+                if done or (not outstanding and clip not in clips):
+                    continue
+                child = self.state.history.start(
+                    context, "twitter_video", "video.twimg.com"
+                )
+                child.metrics["video_index"] = index
+                try:
+                    if outstanding:
+                        child.step("checking_share")
+                        uploaded = self.client.files_info(file=outstanding)["file"]
+                        if uploaded.get("id") != outstanding or not self._share_ts(
+                            channel, thread, uploaded
+                        ):
+                            child.step("stopped", "failed", "share_unconfirmed")
+                            continue
+                        self._save_upload(
+                            channel, thread, uploaded, tv_clip=(source_ts, clip)
+                        )
+                        file_id = outstanding
+                    else:
+                        file_id = self.video(
+                            channel,
+                            thread,
+                            clips[clip],
+                            child,
+                            tv_clip=(source_ts, clip),
+                        )
+                except UploadFailed as exc:
+                    child.metrics["failed_stage"] = child.stage
+                    child.step("stopped", "failed", str(exc))
+                except MediaFailure as exc:
+                    outcome = (
+                        "skipped"
+                        if exc.reason in {"no_output", "no_video", "too_large"}
+                        else "failed"
+                    )
+                    child.step("stopped", outcome, exc.reason)
+                except Exception:
+                    reason = {
+                        "checking_share": "share_unconfirmed",
+                        "downloading": "media_worker_failed",
+                        "shared": "reply_tracking_failed",
+                    }.get(child.stage, "listener_failed")
+                    child.step("stopped", "failed", reason)
+                else:
+                    child.step("posted", "success", reply_id=file_id)
+                    trace.metrics["videos_uploaded"] += 1
+                    trace.progress()
+                    first = first or file_id
+            self._finish_twitter_tv(context, source_ts, trace, first)
+        except Exception:
+            trace.step(
+                "stopped", "failed", "reply_failed" if not first else "partial_media"
+            )
+            raise
+        finally:
+            self.state.release_twitter_tv(channel, source_ts)
+
+    def _finish_twitter_tv(self, context, source_ts, trace, first):
+        channel = context.channel
+        progress = self.state.twitter_tv_progress(channel, source_ts)
+        if not progress:
+            trace.step("stopped", "skipped", "source_deleted")
+            return
+        # A short or empty retry response must never erase an earlier failure.
+        failed = sum(not file and not done for _, file, done in progress)
+        uncertain = sum(file is not None for _, file, _ in progress)
+        if not failed and not uncertain:
+            self.state.consume_twitter_tv(channel, source_ts)
+            trace.step("posted", "success", reply_id=first)
+            return
+        messages = []
+        if failed:
+            messages.append(
+                "I couldn't upload the Twitter thread video."
+                if len(progress) == 1
+                else f"I couldn't upload {failed} of {len(progress)} Twitter thread videos."
+            )
+        if uncertain:
+            messages.append(
+                "Slack hasn't confirmed every upload. Check this thread. "
+                "I'll check unconfirmed files again without sending another copy."
+            )
+        messages.append(
+            "Remove and re-add 📺 to retry failed videos and check pending uploads."
+            if failed
+            else "Remove and re-add 📺 to check again."
+        )
+        self.media_notice(context, " ".join(messages))
+        trace.step("incomplete", "failed", "partial_media", reply_id=first)
+
     def _post_thread_page(self, channel, thread, text, blocks):
         try:
             return post(self.client, channel, text, thread, blocks=blocks)
@@ -148,20 +289,35 @@ class Replies:
                 raise
             return post(self.client, channel, text, thread, blocks=without_images)
 
-    def _save_upload(self, channel, thread, uploaded):
-        # Completion may return only a file ID, with shares appearing later.
+    @staticmethod
+    def _share_ts(channel, thread, uploaded):
         shares = uploaded.get("shares") or {}
-        entries = [e for group in shares.values() for e in group.get(channel, [])]
-        ts = next((e["ts"] for e in entries if e.get("thread_ts") == thread), None)
-        self.state.save(channel, ts, uploaded["id"])
+        entries = (e for group in shares.values() for e in group.get(channel, []))
+        return next((e["ts"] for e in entries if e.get("thread_ts") == thread), None)
 
-    def video(self, channel, thread, url, trace, *, threads=False):
+    def _save_upload(self, channel, thread, uploaded, *, tv_clip=None):
+        # Completion may return only a file ID, with shares appearing later.
+        ts = self._share_ts(channel, thread, uploaded)
+        self.state.save(channel, ts, uploaded["id"], tv_clip=tv_clip)
+
+    def video(self, channel, thread, url, trace, *, threads=False, tv_clip=None):
+        def record_share(file_id):
+            self.state.twitter_tv_sharing(channel, *tv_clip, file_id)
+
         trace.step("downloading")
         stream = fetch_video(url, threads=True) if threads else fetch_video(url)
         with stream as media:
-            uploaded = upload(self.client, media, channel, thread, HINT, trace)
+            uploaded = upload(
+                self.client,
+                media,
+                channel,
+                thread,
+                HINT,
+                trace,
+                record_share=record_share if tv_clip else None,
+            )
         trace.step("shared")
-        self._save_upload(channel, thread, uploaded)
+        self._save_upload(channel, thread, uploaded, tv_clip=tv_clip)
         return uploaded["id"]
 
     def _find(self, item):

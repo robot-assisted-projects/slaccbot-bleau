@@ -7,11 +7,15 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | Trigger | Response in the original thread |
 | --- | --- |
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
-| Twitter or X link | The corresponding xnotme.com URL. On post links, click the bot’s 🧵 reaction to read the Twitter thread in Slack. |
+| Twitter or X link | The corresponding xnotme.com URL. On post links, react with 🧵 to read the Twitter thread or 📺 to download its videos in Slack. |
 | Public Threads post | The public embed link and available text, photos and videos. You can read the preview in Slack without a Threads account. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
 
 For Twitter/X posts, Slaccbot adds 🧵 (`:thread:`) to its own link reply. Only a member’s reaction starts the lookup. You can also add 🧵 manually if the bot couldn’t add it. Slaccbot sends numeric post IDs to [FxTwitter](https://docs.fxembed.com/api/twitter/operations/2threadid/) and posts the author’s connected public posts in order, with photos when available. It links to videos on X. Several people can click without creating duplicate copies.
+
+For Twitter/X post links, Slaccbot also adds 📺 (`:tv:`) to its link reply. A member’s reaction fetches the public thread from FxTwitter, extracts distinct direct MP4s hosted on video.twimg.com and uploads each clip to the same Slack thread. The media worker downloads those MP4s through the proxy without yt-dlp’s generic extractor, rechecks HTTPS and video.twimg.com, applies the 500 MB limit and 10-minute download limit, and verifies a video stream with ffprobe. If no videos are found, the media queue is full or some downloads fail, the bot reports this in the original thread. Remove and re-add 📺 to retry failed clips from the original list. A shorter response on retry leaves missing clips pending. Refreshed query parameters do not cause duplicate uploads. After all clips succeed, further reactions are ignored.
+
+If Slack loses the final upload confirmation, check the thread and remove and re-add 📺. Slaccbot checks the saved file ID in the original channel and thread. It holds that clip until it can confirm the share, even across restarts. Other failed clips can still retry.
 
 FxTwitter can return incomplete threads. Private or deleted posts may be unavailable. If the lookup fails, remove and re-add your reaction to retry. Longer threads split across up to four Slack replies, each with its own ❌ control. The Slack copy is a snapshot and does not follow later edits or deletions on X.
 
@@ -56,6 +60,8 @@ Queries exclude records exactly 24 hours after arrival. Startup and a once-per-m
 
 For a pending 🧵 action, the bot keeps the Twitter post ID, Slack reply and parent identifiers, and public reporting flag across restarts. It removes that mapping after posting the expansion or deleting the link reply with ❌. It stores no tweet text or images in SQLite.
 
+For a pending 📺 action, the bot keeps the Twitter post ID, Slack reply and parent identifiers, and one-way hashes of the original clip paths, completion status and Slack file IDs awaiting confirmation. These records survive restarts until all clips succeed or the link reply is deleted with ❌. It stores no tweet text, video URLs or media in SQLite.
+
 The Compose stack disables Docker's separate container logs. Use `docker compose exec bot python -m bleau.status` for a read-only summary grouped by feature, outcome and reason, with last occurrence in UTC and count. Use `docker compose ps` for container state.
 
 ## Install the Slack app
@@ -76,7 +82,7 @@ The helper writes individual Compose secret files inside a private, Git-ignored 
 
 ### Slack permissions
 
-The manifest uses bot scopes only. Channels and private groups provide message events and channel metadata. The bot also uses public channel joining, chat posting and deletion, file uploads and deletion, and DM events. It uses `reactions:write` to add 🧵 and `reactions:read` for member reactions. It recognizes mentions in ordinary channel message events to avoid double processing.
+The manifest uses bot scopes only. Channels and private groups provide message events and channel metadata. The bot also uses public channel joining, chat posting and deletion, file uploads and deletion, and DM events. It uses `reactions:write` to add 🧵 and `reactions:read` for member reactions. It uses `files:read` to [check uncertain video shares](https://docs.slack.dev/reference/methods/files.info/) by file ID. It recognizes mentions in ordinary channel message events to avoid double processing.
 
 The following extra permissions are reserved for future features. Granting a scope authorizes the bot to use it now, even before a feature is written. Register any new slash commands or events separately in the manifest.
 
@@ -85,7 +91,6 @@ The following extra permissions are reserved for future features. Granting a sco
 | `app_mentions:read`, `commands` | Dedicated mention events, shortcuts and slash commands |
 | `im:read`, `im:write` | Inspect DM conversation metadata and open DMs |
 | `users:read`, `emoji:read` | Look up workspace profiles and custom emoji |
-| `files:read` | Read files in conversations the app can access |
 | `pins:read`, `bookmarks:read` | Retrieve pins and channel bookmarks |
 
 ## Enable Pi for change proposals and troubleshooting
@@ -170,7 +175,7 @@ To pause future checks, run `sudo systemctl disable --now slaccbot-bleau-deploy.
 ## Operating limits and isolation
 
 - [listeners.toml](listeners.toml) contains separate, initially empty `channels` and `users` exclusion lists for each listener. Use Slack IDs. Rebuild the bot after changes. The publisher list is a heuristic. Free articles can match, unknown publishers can be missed, and a snapshot may not exist.
-- Video sources include Instagram, YouTube, TikTok, Reddit, Vimeo, Dailymotion, Streamable, Twitch and Facebook. The media service accepts individual post URLs, uses yt-dlp with Node and FFmpeg, and checks the result with ffprobe. It considers the first item, prefers 720p, limits the final MP4 to 500 MB (500,000,000 bytes, about 477 MiB) and allows yt-dlp up to 10 minutes. Private, blocked, unsupported or oversized media can be skipped. No site cookies are stored.
+- Video sources include Instagram, YouTube, TikTok, Reddit, Vimeo, Dailymotion, Streamable, Twitch and Facebook. The media service accepts individual post URLs, uses yt-dlp with Node and FFmpeg, and checks the result with ffprobe. It considers the first item, prefers 720p, limits the final MP4 to 500 MB (500,000,000 bytes, about 477 MiB) and allows yt-dlp up to 10 minutes. Private, blocked, unsupported or oversized media can be skipped. No site cookies are stored. Direct video.twimg.com clips from the 📺 reaction use a bounded direct HTTPS downloader through the same proxy instead of yt-dlp, while yt-dlp keeps the generic extractor disabled.
 - One video runs at a time. The downloader has 1.5 GiB of temporary storage for source tracks, merging and the final MP4. After validation, the worker streams the file through the bot to Slack in 256 KiB chunks. The bot never buffers the whole file. Temporary files are removed on success, failure or disconnect. There is no persistent media volume. Linux [tmpfs may use swap](https://docs.docker.com/engine/storage/tmpfs/). SQLite retains reply identifiers for deletion, event IDs for 24 hours and recent request timestamps for rate limiting. Work queues are bounded and in memory, so overload or restart can drop work.
 - The media and Pi workers run as non-root with separate internal networks, read-only roots, resource limits and temporary scratch space. The media proxy accepts only HTTPS tunnels to public IPv4 addresses. Pi's proxy restricts connections to the DeepSeek API. No worker has Slack or GitHub credentials, a Docker socket or a mounted checkout. Each Pi worker gets only its model key.
 - [Pi](https://pi.dev/) runs in print mode with tools, MCP, extensions, skills and session persistence disabled. The proposal worker returns file contents as JSON. The bot checks paths, size and syntax without executing proposed code. Both drafts and revisions can change Python in `bleau/` and `tests/`, this README, `listeners.toml` and the two media download modules `workers/media.py` and `workers/threads_video.py`. Review the complete diff, including tests and any changes to the bot's own checks. Containers share the host kernel. Use a disposable VM for higher-risk reviews.

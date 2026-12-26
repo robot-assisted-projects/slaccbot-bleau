@@ -12,7 +12,9 @@ from slack_sdk.errors import SlackApiError
 from .media_limits import CHUNK, IDLE_LIMIT, TRANSFER_LIMIT
 from .services import VideoStream
 
-SLACK_ERRORS = {
+# A definitive refusal means Slack did not share the file. A timeout or
+# unknown error keeps the ticket pending for reconciliation on the next click.
+SHARE_REJECTIONS = {
     "access_denied",
     "accesslimited",
     "account_inactive",
@@ -26,8 +28,6 @@ SLACK_ERRORS = {
     "file_uploads_except_images_disabled",
     "file_type_not_allowed",
     "file_too_large",
-    "file_update_failed",
-    "internal_error",
     "invalid_arguments",
     "invalid_auth",
     "invalid_channel",
@@ -40,14 +40,20 @@ SLACK_ERRORS = {
     "posting_to_channel_denied",
     "rate_limited",
     "ratelimited",
-    "request_timeout",
     "restricted_action",
-    "service_unavailable",
     "storage_limit_reached",
     "thread_not_found",
     "token_expired",
     "token_revoked",
     "too_large",
+}
+
+
+SLACK_ERRORS = SHARE_REJECTIONS | {
+    "file_update_failed",
+    "internal_error",
+    "request_timeout",
+    "service_unavailable",
     "upload_failed",
 }
 
@@ -131,7 +137,9 @@ def transfer(url, media: VideoStream, trace):
         conn.close()
 
 
-def upload(client, media: VideoStream, channel, thread, hint, trace):
+def upload(
+    client, media: VideoStream, channel, thread, hint, trace, *, record_share=None
+):
     trace.metrics.update(file_bytes=media.size, sent_bytes=0)
     trace.step("uploading")
     try:
@@ -141,12 +149,21 @@ def upload(client, media: VideoStream, channel, thread, hint, trace):
         trace.step("connecting")
         transfer(ticket["upload_url"], media, trace)
         trace.step("sharing")
-        result = client.files_completeUploadExternal(
-            files=[{"id": ticket["file_id"], "title": "Video"}],
-            channel_id=channel,
-            thread_ts=thread,
-            initial_comment=hint,
-        )
+        if record_share:
+            record_share(ticket["file_id"])
+        try:
+            result = client.files_completeUploadExternal(
+                files=[{"id": ticket["file_id"], "title": "Video"}],
+                channel_id=channel,
+                thread_ts=thread,
+                initial_comment=hint,
+            )
+        except SlackApiError as exc:
+            if record_share and exc.response.get("error") in SHARE_REJECTIONS:
+                record_share(None)
+            raise
+        if record_share and result["files"][0]["id"] != ticket["file_id"]:
+            raise UploadFailed("unexpected_upload_error")
         return result["files"][0]
     except UploadFailed:
         raise

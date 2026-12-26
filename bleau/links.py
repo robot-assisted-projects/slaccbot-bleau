@@ -40,7 +40,7 @@ def domain(url: SplitResult, host: str) -> bool:
 
 
 def video_site(url: SplitResult) -> str | None:
-    """Admit individual post links only. The extractor and ffprobe check the media."""
+    """Admit supported post links and direct Twitter video MP4s."""
     host = url.netloc.removeprefix("www.").removeprefix("m.")
     path = url.path
     if host == "youtube.com" and path == "/watch" and parse_qs(url.query).get("v"):
@@ -64,6 +64,7 @@ def video_site(url: SplitResult) -> str | None:
         "clips.twitch.tv": r"/[\w-]+",
         "twitch.tv": r"/(?:videos/\d+|[\w-]+/clip/[\w-]+)",
         "facebook.com": r"/(?:[^/]+/videos/\d+|reel/\d+|share/[vr]/[\w-]+)",
+        "video.twimg.com": r"/.+\.(?i:mp4)$",
     }
     if host in patterns and re.match(patterns[host] + r"(?:/|$)", path, re.ASCII):
         return "reddit" if host.endswith(("reddit.com", "redd.it")) else host

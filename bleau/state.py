@@ -12,7 +12,11 @@ class State:
     def __init__(self, path):
         self.lock = threading.Lock()
         self.expanding = set()
+        self.expanding_tv = set()
         self.db = sqlite3.connect(path, check_same_thread=False)
+        new_tv_table = not self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='twitter_tv_links'"
+        ).fetchone()
         self.db.executescript("""
             PRAGMA secure_delete=ON;
             PRAGMA foreign_keys=ON;
@@ -26,10 +30,26 @@ class State:
                 PRIMARY KEY(channel,ts),
                 FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS twitter_tv_links (
+                channel TEXT, ts TEXT, thread TEXT, public INTEGER, post_id TEXT,
+                PRIMARY KEY(channel,ts),
+                FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS twitter_tv_progress (
+                channel TEXT, ts TEXT, video TEXT, file TEXT, done INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(channel,ts,video),
+                FOREIGN KEY(channel,ts) REFERENCES twitter_tv_links(channel,ts) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS requests (member TEXT, created INTEGER);
             CREATE TABLE IF NOT EXISTS questions (member TEXT, created INTEGER);
             CREATE TABLE IF NOT EXISTS processed_reviews (id INTEGER PRIMARY KEY);
         """)
+        if new_tv_table:
+            with self.lock, self.db:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO twitter_tv_links "
+                    "SELECT channel, ts, thread, public, post_id FROM twitter_links"
+                )
         self.history = History(self.db, self.lock)
         self.threads = SupportThreads(self.db, self.lock)
         self.purge()
@@ -99,16 +119,36 @@ class State:
             self.db.execute(f"INSERT INTO {table} VALUES (?,?)", (user, now))
             return True
 
-    def save(self, channel, ts=None, file=None, *, twitter=None, expanded_from=None):
+    def save(
+        self,
+        channel,
+        ts=None,
+        file=None,
+        *,
+        twitter=None,
+        expanded_from=None,
+        tv_clip=None,
+    ):
         with self.lock, self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO replies VALUES (?,?,?)", (channel, ts, file)
             )
+            if tv_clip:
+                # Keep the deletion record and confirmed progress together.
+                source_ts, clip = tv_clip
+                self.db.execute(
+                    "UPDATE twitter_tv_progress SET done=1, file=NULL "
+                    "WHERE channel=? AND ts=? AND video=? AND file=?",
+                    (channel, source_ts, clip, file),
+                )
             if twitter:
                 context, post_id = twitter
+                values = (channel, ts, context.thread, context.public, post_id)
                 self.db.execute(
-                    "INSERT OR IGNORE INTO twitter_links VALUES (?,?,?,?,?)",
-                    (channel, ts, context.thread, context.public, post_id),
+                    "INSERT OR IGNORE INTO twitter_links VALUES (?,?,?,?,?)", values
+                )
+                self.db.execute(
+                    "INSERT OR IGNORE INTO twitter_tv_links VALUES (?,?,?,?,?)", values
                 )
             if expanded_from:
                 # Consume the action with the first page, even if the bot
@@ -134,6 +174,60 @@ class State:
     def release_twitter(self, channel, ts):
         with self.lock:
             self.expanding.discard((channel, ts))
+
+    def consume_twitter_tv(self, channel, ts):
+        with self.lock, self.db:
+            self.db.execute(
+                "DELETE FROM twitter_tv_links WHERE channel=? AND ts=?",
+                (channel, ts),
+            )
+
+    def claim_twitter_tv(self, channel, ts):
+        """Only one queued or running video expansion per bot reply."""
+        with self.lock:
+            if (channel, ts) in self.expanding_tv:
+                return None
+            row = self.db.execute(
+                "SELECT thread,public,post_id FROM twitter_tv_links "
+                "WHERE channel=? AND ts=?",
+                (channel, ts),
+            ).fetchone()
+            if row:
+                self.expanding_tv.add((channel, ts))
+                return Context(channel, row[0], bool(row[1])), row[2]
+
+    def release_twitter_tv(self, channel, ts):
+        with self.lock:
+            self.expanding_tv.discard((channel, ts))
+
+    def twitter_tv_progress(self, channel, ts, clips=()):
+        """Freeze the first set of clip IDs. Never persist a CDN URL."""
+        query = (
+            "SELECT video, file, done FROM twitter_tv_progress "
+            "WHERE channel=? AND ts=? ORDER BY rowid"
+        )
+        with self.lock, self.db:
+            rows = self.db.execute(query, (channel, ts)).fetchall()
+            if not rows and clips:
+                self.db.executemany(
+                    "INSERT INTO twitter_tv_progress (channel, ts, video) "
+                    "SELECT channel, ts, ? FROM twitter_tv_links WHERE channel=? AND ts=?",
+                    ((clip, channel, ts) for clip in clips),
+                )
+                rows = self.db.execute(query, (channel, ts)).fetchall()
+            return rows
+
+    def twitter_tv_sharing(self, channel, ts, clip, file_id):
+        """Persist Slack's ticket before sharing, even if the response is lost."""
+        with self.lock, self.db:
+            updated = self.db.execute(
+                "UPDATE twitter_tv_progress SET file=? "
+                "WHERE channel=? AND ts=? AND video=? AND done=0 "
+                "AND (file IS NULL OR ? IS NULL)",
+                (file_id, channel, ts, clip, file_id),
+            )
+            if not updated.rowcount:
+                raise RuntimeError("clip no longer pending")
 
     def lookup(self, channel=None, ts=None, file=None):
         with self.lock:

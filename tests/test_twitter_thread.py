@@ -7,7 +7,7 @@ from slack_sdk.models.blocks import Block
 
 from bleau import fxtwitter, twitter_messages
 from bleau.diagnostics import Context
-from bleau.replies import HINT, THREAD_HINT
+from bleau.replies import HINT, THREAD_HINT, TV_HINT
 from bleau.state import State
 from tests.test_bot import BotFixture
 
@@ -51,8 +51,13 @@ class TwitterThreadTest(BotFixture):
         link = self.client.chat_postMessage.call_args.kwargs["text"]
         self.assertIn(HINT, link)
         self.assertIn(":thread: to post the Twitter thread to this Slack thread", link)
-        self.client.reactions_add.assert_called_once_with(
-            channel="C", timestamp="reply", name="thread"
+        self.assertIn(TV_HINT, link)
+        self.assertEqual(
+            self.client.reactions_add.call_args_list,
+            [
+                call(channel="C", timestamp="reply", name="thread"),
+                call(channel="C", timestamp="reply", name="tv"),
+            ],
         )
         self.react("seed", user="BOT", item_user="BOT")
         self.connect.assert_not_called()
@@ -67,7 +72,7 @@ class TwitterThreadTest(BotFixture):
         )
         self.http.close.assert_called_once()
         self.assertEqual(self.client.chat_postMessage.call_count, 2)
-        self.client.reactions_add.assert_called_once()
+        self.assertEqual(self.client.reactions_add.call_count, 2)
         post = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual((post["channel"], post["thread_ts"]), ("C", "original"))
         self.assertFalse(post["unfurl_media"] or post["unfurl_links"])
@@ -100,7 +105,7 @@ class TwitterThreadTest(BotFixture):
         self.send(
             "https://mobile.twitter.com/i/web/status/102/photo/1?token=secret", "valid"
         )
-        self.client.reactions_add.assert_called_once()
+        self.assertEqual(self.client.reactions_add.call_count, 2)
         self.react("file", item={"type": "file", "file": "F"})
         self.react("other-channel", item=ITEM | {"channel": "D"})
         self.react("unrecorded", item=ITEM | {"ts": "other"})
@@ -358,5 +363,8 @@ class TwitterThreadTest(BotFixture):
         self.assertIn("Body 102", str(self.client.chat_postMessage.call_args))
         self.assertEqual(
             self.client.reactions_add.call_args_list,
-            [call(channel="C", timestamp="reply", name="thread")],
+            [
+                call(channel="C", timestamp="reply", name="thread"),
+                call(channel="C", timestamp="reply", name="tv"),
+            ],
         )

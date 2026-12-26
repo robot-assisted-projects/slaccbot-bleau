@@ -1,9 +1,10 @@
-"""Download signed Threads MP4s inside the isolated media worker."""
+"""Download allowlisted direct MP4s inside the isolated media worker."""
 
 import time
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import urlsplit
 
+from bleau.links import parse, video_site
 from bleau.media_limits import CHUNK, DOWNLOAD_LIMIT, MAX_BYTES
 from bleau.threads_media import media_url
 
@@ -14,6 +15,45 @@ HEADERS = {
     "Accept": "video/mp4",
     "Accept-Encoding": "identity",
 }
+TWITTER_HOST = "video.twimg.com"
+
+
+def twitter_video_url(raw):
+    """Return a strict HTTPS video.twimg.com MP4 URL or None."""
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    url = parse(raw)
+    if (
+        not url
+        or url.scheme != "https"
+        or url.netloc != TWITTER_HOST
+        or video_site(url) != TWITTER_HOST
+    ):
+        return None
+    try:
+        port = url.port
+    except ValueError:
+        return None
+    if (
+        url.username is not None
+        or url.password is not None
+        or port is not None
+        or url.fragment
+        or not url.path.startswith("/")
+        or not url.path.lower().endswith(".mp4")
+    ):
+        return None
+    return url.geturl()
+
+
+def _direct_url(raw, source):
+    if source == "threads":
+        return media_url(raw)
+    if source == "twitter":
+        return twitter_video_url(raw)
+    if source is None:
+        return media_url(raw) or twitter_video_url(raw)
 
 
 def _size(response):
@@ -37,9 +77,9 @@ def _size(response):
     return size
 
 
-def download_mp4(raw, path):
+def download_mp4(raw, path, *, source=None):
     """Recheck the destination here. Never follow redirects or forward cookies."""
-    url = media_url(raw)
+    url = _direct_url(raw, source)
     if not url:
         raise Rejected("download_failed")
     target = urlsplit(url)
