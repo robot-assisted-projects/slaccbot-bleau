@@ -68,6 +68,13 @@ class TwitterThreadTest(BotFixture):
         post = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual((post["channel"], post["thread_ts"]), ("C", "original"))
         self.assertFalse(post["unfurl_media"] or post["unfurl_links"])
+        self.assertIn("Unrolling", post["text"])
+        self.assertIn("Delete", str(post["blocks"]))
+        self.assertNotIn("secret", str(post))
+        self.client.chat_update.assert_called_once()
+        post = self.client.chat_update.call_args.kwargs
+        self.assertEqual((post["channel"], post["ts"]), ("C", "reply"))
+        self.assertNotIn("Unrolling", str(post))
         self.assertIn("@example", post["text"])
         self.assertIn(HINT, post["text"])
         self.assertNotIn("xnotme", str(post))
@@ -100,6 +107,91 @@ class TwitterThreadTest(BotFixture):
         )
         self.connect.assert_called_once()
         self.client.reactions_add.assert_not_called()
+
+    def test_progress_is_visible_before_preview_work_and_cannot_be_started_twice(self):
+        self.bot.previews = Mock()
+        self.send(LINK, thread_ts="root")
+        self.client.chat_postMessage.assert_called_once()
+        progress = self.client.chat_postMessage.call_args.kwargs
+        self.assertIn("Unrolling", progress["text"])
+        self.assertEqual(progress["thread_ts"], "root")
+        self.assertNotIn("Retry thread", str(progress))
+        self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
+        self.react()
+        self.click(twitter_messages.RETRY_THREAD)
+        self.bot.previews.submit.assert_called_once()
+        self.connect.assert_not_called()
+        self.client.chat_update.assert_not_called()
+        work, *args = self.bot.previews.submit.call_args.args
+        work(*args)
+        self.client.chat_update.assert_called_once()
+        result = self.client.chat_update.call_args.kwargs
+        self.assertEqual(result["ts"], "reply")
+        self.assertIn("Body 102", str(result["blocks"]))
+        self.client.chat_postMessage.assert_called_once()
+
+    def test_delete_progress_while_queued_cancels_lookup(self):
+        self.bot.previews = Mock()
+        self.send(LINK)
+        self.click(twitter_messages.DELETE)
+        work, *args = self.bot.previews.submit.call_args.args
+        work(*args)
+        self.connect.assert_not_called()
+        self.client.chat_update.assert_not_called()
+        self.client.chat_postMessage.assert_called_once()
+        self.assertIsNone(self.state.lookup("C", "reply"))
+        self.assertFalse(self.state.expanding)
+
+    def test_delete_progress_while_fetching_does_not_post_anything_else(self):
+        def delete():
+            self.react("remove", "x")
+            return response(tweet(102))
+
+        self.http.getresponse.side_effect = delete
+        self.send(LINK)
+        self.client.chat_postMessage.assert_called_once()
+        self.client.chat_update.assert_not_called()
+        self.assertIsNone(self.state.lookup("C", "reply"))
+
+    def test_busy_preview_worker_replaces_progress_with_retry(self):
+        previews = self.bot.previews
+        self.bot.previews = Mock()
+        self.bot.previews.submit.return_value = False
+        self.send(LINK)
+        self.connect.assert_not_called()
+        notice = self.client.chat_update.call_args.kwargs
+        self.assertEqual(notice["ts"], "reply")
+        self.assertIn("queue is full", notice["text"])
+        self.assertIn("Retry thread", str(notice["blocks"]))
+        self.assertEqual(
+            self.state.history.local("C")["recent"][0]["reason"], "queue_full"
+        )
+        self.bot.previews = previews
+        self.click(twitter_messages.RETRY_THREAD)
+        self.client.chat_postMessage.assert_called_once()
+        self.assertIn("Body 102", str(self.client.chat_update.call_args))
+
+    def test_rejected_first_page_replaces_progress_with_retry(self):
+        self.client.chat_update.side_effect = [
+            SlackApiError("rejected", {"error": "invalid_blocks"}),
+            {"ts": "reply"},
+        ]
+        with self.assertRaises(SlackApiError):
+            self.send(LINK)
+        self.client.chat_postMessage.assert_called_once()
+        notice = self.client.chat_update.call_args.kwargs
+        self.assertEqual(notice["ts"], "reply")
+        self.assertIn("Retry thread", str(notice["blocks"]))
+        self.assertFalse(self.state.expanding)
+
+    def test_missing_progress_message_does_not_create_a_new_reply(self):
+        self.client.chat_update.side_effect = SlackApiError(
+            "missing", {"error": "message_not_found"}
+        )
+        self.send(LINK)
+        self.client.chat_update.assert_called_once()
+        self.client.chat_postMessage.assert_called_once()
+        self.assertIsNone(self.state.lookup("C", "reply"))
 
     def test_legacy_reactions_require_recorded_link_and_eligible_member(self):
         self.legacy_link()
@@ -142,7 +234,7 @@ class TwitterThreadTest(BotFixture):
         )
         self.send(LINK, channel_type="group")
 
-        msg = self.client.chat_postMessage.call_args.kwargs
+        msg = self.client.chat_update.call_args.kwargs
         blocks = msg["blocks"]
         self.assertEqual(
             [
@@ -176,8 +268,10 @@ class TwitterThreadTest(BotFixture):
             response(original),
         ]
         self.send(LINK, thread_ts="root")
-        msg = self.client.chat_postMessage.call_args.kwargs
-        self.assertEqual(msg["thread_ts"], "root")
+        msg = self.client.chat_update.call_args.kwargs
+        self.assertEqual(
+            self.client.chat_postMessage.call_args.kwargs["thread_ts"], "root"
+        )
         self.assertIn("4 posts", msg["text"])
         self.assertNotIn("<!channel>", msg["text"])
         blocks = msg["blocks"]
@@ -217,7 +311,7 @@ class TwitterThreadTest(BotFixture):
             [c.args[1] for c in self.http.request.call_args_list],
             ["/2/thread/102", "/2/thread/99"],
         )
-        msg = self.client.chat_postMessage.call_args.kwargs
+        msg = self.client.chat_update.call_args.kwargs
         self.assertIn("example/status/102|View on X", msg["text"])
         self.assertIn("Post 2", str(msg["blocks"]))
         self.assertEqual(
@@ -319,14 +413,18 @@ class TwitterThreadTest(BotFixture):
             response(tweet(102)),
         ]
         self.send(LINK)
-        failure = self.client.chat_postMessage.call_args.kwargs
+        failure = self.client.chat_update.call_args.kwargs
         self.assertIn("xnotme", failure["text"])
         self.assertIn("Retry thread", str(failure["blocks"]))
-        self.assertEqual(failure["thread_ts"], "parent")
-        self.client.chat_update.return_value = {"ts": "reply"}
+        self.assertEqual(failure["ts"], "reply")
+        self.assertNotIn("Unrolling", str(failure))
         self.click(twitter_messages.RETRY_THREAD)
         self.click(twitter_messages.RETRY_THREAD, event_id="again")
-        self.client.chat_update.assert_called_once()
+        self.client.chat_postMessage.assert_called_once()
+        self.assertEqual(self.client.chat_update.call_count, 3)
+        self.assertIn("Unrolling", str(self.client.chat_update.call_args_list[1]))
+        for edit in self.client.chat_update.call_args_list:
+            self.assertEqual(edit.kwargs["ts"], "reply")
         self.assertIn(
             "Body 102", str(self.client.chat_update.call_args.kwargs["blocks"])
         )
@@ -402,11 +500,14 @@ class TwitterThreadTest(BotFixture):
         self.send(LINK)
         self.assertEqual(self.client.chat_postMessage.call_count, 4)
         self.assertEqual(self.sleep.call_count, 3)
-        for page, ts in zip(
-            self.client.chat_postMessage.call_args_list, ids, strict=True
-        ):
+        self.client.chat_update.assert_called_once()
+        self.assertEqual(self.client.chat_update.call_args.kwargs["ts"], "one")
+        posted = self.client.chat_postMessage.call_args_list
+        for reply in posted:
+            self.assertEqual(reply.kwargs["thread_ts"], "parent")
+        pages = [self.client.chat_update.call_args, *posted[1:]]
+        for page, ts in zip(pages, ids, strict=True):
             self.assertLessEqual(len(page.kwargs["blocks"]), 50)
-            self.assertEqual(page.kwargs["thread_ts"], "parent")
             self.assertIn(HINT, page.kwargs["text"])
             self.assertIsNotNone(self.state.lookup("C", ts))
             for block in Block.parse_all(page.kwargs["blocks"]):
@@ -434,8 +535,10 @@ class TwitterThreadTest(BotFixture):
         self.http.getresponse.return_value = response(tweet(102, text="a" * 13000))
 
         def fail_second_page(**kwargs):
-            if "Part 1/2" in kwargs["text"]:
+            if "Unrolling" in kwargs["text"]:
                 return {"ts": "first"}
+            self.assertIn("Part 1/2", self.client.chat_update.call_args.kwargs["text"])
+            self.assertIn("Part 2/2", kwargs["text"])
             self.assertIsNotNone(self.state.lookup("C", "first"))
             pending = self.state.db.execute("SELECT count(*) FROM twitter_links")
             self.assertEqual(pending.fetchone()[0], 0)
@@ -455,7 +558,7 @@ class TwitterThreadTest(BotFixture):
         anchor["media"] = {"videos": [{"url": "https://other.test/file.mp4"}]}
         self.http.getresponse.return_value = response(anchor)
         self.send("https://x.com/i/status/102/video/1")
-        msg = self.client.chat_postMessage.call_args.kwargs
+        msg = self.client.chat_update.call_args.kwargs
         self.assertIn("https://x.com/i/status/102|View video on X", str(msg["blocks"]))
         self.assertNotIn("other.test", str(msg))
 
@@ -463,13 +566,13 @@ class TwitterThreadTest(BotFixture):
         anchor = tweet(102)
         anchor["media"] = {"photos": [{"url": PHOTO}]}
         self.http.getresponse.return_value = response(anchor)
-        self.client.chat_postMessage.side_effect = [
+        self.client.chat_update.side_effect = [
             SlackApiError("missing image", {"error": "invalid_blocks"}),
             {"ts": "text"},
         ]
         self.send(LINK)
-        self.assertNotIn("image_url", str(self.client.chat_postMessage.call_args))
-        self.assertIn("Body 102", str(self.client.chat_postMessage.call_args))
+        self.assertNotIn("image_url", str(self.client.chat_update.call_args))
+        self.assertIn("Body 102", str(self.client.chat_update.call_args))
         self.client.reactions_add.assert_not_called()
 
     def test_profile_picture_local_time_and_safe_display_name(self):
@@ -479,7 +582,7 @@ class TwitterThreadTest(BotFixture):
         anchor["author"].update(name="Name <!channel> & <@U123>", avatar_url=avatar)
         self.http.getresponse.return_value = response(anchor, [tweet(101), anchor])
         self.send(LINK)
-        msg = self.client.chat_postMessage.call_args.kwargs
+        msg = self.client.chat_update.call_args.kwargs
         blocks = msg["blocks"]
         self.assertEqual(sum(b["type"] == "divider" for b in blocks), 1)
         byline = next(b for b in blocks if avatar in str(b))
@@ -511,12 +614,12 @@ class TwitterThreadTest(BotFixture):
         )
         anchor["media"] = {"photos": [{"url": PHOTO}]}
         self.http.getresponse.return_value = response(anchor)
-        self.client.chat_postMessage.side_effect = [
+        self.client.chat_update.side_effect = [
             SlackApiError("bad avatar", {"error": "invalid_blocks"}),
             {"ts": "reply"},
         ]
         self.send(LINK)
-        blocks = self.client.chat_postMessage.call_args.kwargs["blocks"]
+        blocks = self.client.chat_update.call_args.kwargs["blocks"]
         self.assertNotIn("profile_images", str(blocks))
         self.assertIn(PHOTO, str(blocks))
         self.assertIn("Body 102", str(blocks))

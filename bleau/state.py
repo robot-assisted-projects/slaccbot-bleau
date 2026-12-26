@@ -137,9 +137,17 @@ class State:
         tv_clip=None,
     ):
         with self.lock, self.db:
-            self.db.execute(
-                "INSERT OR IGNORE INTO replies VALUES (?,?,?)", (channel, ts, file)
-            )
+            if expanded_from and expanded_from == ts:
+                # A delete can finish while chat.update is in flight. Never
+                # recreate its record or schedule media for a removed message.
+                if not self.db.execute(
+                    "SELECT 1 FROM replies WHERE channel=? AND ts=?", (channel, ts)
+                ).fetchone():
+                    return False
+            else:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO replies VALUES (?,?,?)", (channel, ts, file)
+                )
             if tv_clip:
                 # Keep the deletion record and confirmed progress together.
                 source_ts, clip = tv_clip
@@ -178,6 +186,7 @@ class State:
                     "DELETE FROM twitter_links WHERE channel=? AND ts=?",
                     (channel, expanded_from),
                 )
+            return True
 
     def twitter_video_source(self, channel, ts):
         with self.lock:

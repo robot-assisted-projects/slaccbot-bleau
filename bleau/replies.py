@@ -125,58 +125,63 @@ class Replies:
             clips.extend(Clip(ts, url, caption) for url, caption in page.videos)
         return first, clips
 
-    def twitter_thread(self, context, source_ts, post_id, trace, queue_videos=None):
-        """Automatic previews share their fetched media with the upload queue.
+    def twitter_progress(self, context, post_id, ts=None):
+        message = "⏳ Unrolling the Twitter thread…"
+        blocks = twitter_messages.notice(message, HINT)
+        text = f"{message}\n{HINT}"
+        if ts:
+            self.client.chat_update(
+                channel=context.channel, ts=ts, text=text, blocks=blocks
+            )
+        else:
+            reply = post(
+                self.client, context.channel, text, context.thread, blocks=blocks
+            )
+            ts = reply["ts"]
+            self.state.save(context.channel, ts, twitter=(context, post_id))
+        return ts
 
-        Previously posted link replies still support their independent reactions.
-        A retry from a new failure notice replaces the notice in place.
-        """
-        channel, thread = context.channel, context.thread
+    def twitter_failure(self, context, ts, post_id, reason):
+        if not self.state.lookup(context.channel, ts):
+            return
+        message = f"{reason} <https://xnotme.com/i/status/{post_id}|Try xnotme>"
+        self.client.chat_update(
+            channel=context.channel,
+            ts=ts,
+            text=f"{message}\n{HINT}",
+            blocks=twitter_messages.notice(
+                message,
+                HINT,
+                url=f"https://x.com/i/status/{post_id}",
+                retry=twitter_messages.RETRY_THREAD,
+            ),
+        )
+
+    def twitter_thread(self, context, source_ts, post_id, trace, queue_videos=None):
+        """Replace progress with page one. Older link reactions post separately."""
+        channel = context.channel
         first = None
         uploads = []
+        showing_progress = queue_videos is not None
         try:
-            if source_ts and not self.state.lookup(channel, source_ts):
+            if not self.state.lookup(channel, source_ts):
                 trace.step("stopped", "skipped", "source_deleted")
                 return
             trace.step("fetching_thread")
             posts = fxtwitter.read(post_id)
             if not posts:
-                if source_ts and not self.state.lookup(channel, source_ts):
+                if not self.state.lookup(channel, source_ts):
                     trace.step("stopped", "skipped", "source_deleted")
                     return
-                message = (
-                    "I couldn’t retrieve this Twitter thread. "
-                    f"<https://xnotme.com/i/status/{post_id}|Try xnotme>"
-                )
-                if not source_ts:
-                    blocks = twitter_messages.notice(
-                        message,
-                        HINT,
-                        url=f"https://x.com/i/status/{post_id}",
-                        retry=twitter_messages.RETRY_THREAD,
+                message = "I couldn’t retrieve this Twitter thread."
+                if queue_videos is None:
+                    self.media_notice(
+                        context,
+                        f"{message} <https://xnotme.com/i/status/{post_id}|Try xnotme>",
                     )
-                    reply = post(
-                        self.client,
-                        channel,
-                        f"{message}\n{HINT}",
-                        thread,
-                        blocks=blocks,
-                    )
-                    self.state.save(channel, reply["ts"], twitter=(context, post_id))
-                elif queue_videos is None:
-                    self.media_notice(context, message)
                 else:
-                    self.client.chat_update(
-                        channel=channel,
-                        ts=source_ts,
-                        text=f"{message}\n{HINT}",
-                        blocks=twitter_messages.notice(
-                            "Still unavailable. Please try again later. " + message,
-                            HINT,
-                            url=f"https://x.com/i/status/{post_id}",
-                            retry=twitter_messages.RETRY_THREAD,
-                        ),
-                    )
+                    showing_progress = False
+                    self.twitter_failure(context, source_ts, post_id, message)
                 trace.step("stopped", "failed", "thread_unavailable")
                 return
             trace.step("posting")
@@ -185,37 +190,56 @@ class Replies:
             ):
                 if first:
                     time.sleep(1)
-                if (first or source_ts) and not self.state.lookup(
-                    channel, first or source_ts
-                ):
+                if not self.state.lookup(channel, first or source_ts):
                     trace.step("stopped", "skipped", "source_deleted")
                     return
                 replace = source_ts if not first and queue_videos else None
                 reply = self._post_twitter_page(context, page, replace)
-                ts = reply["ts"]
+                showing_progress = False
+                ts = replace or reply["ts"]
                 videos = (
                     (context, post_id, page.clips)
                     if queue_videos and page.clips
                     else None
                 )
-                self.state.save(
+                if not self.state.save(
                     channel,
                     ts,
                     expanded_from=source_ts if not first else None,
                     twitter_tv=videos,
-                )
+                ):
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
                 if videos:
                     uploads.append((ts, page.clips))
                 first = first or ts
             trace.step("posted", "success", reply_id=first)
-        except Exception:
+        except Exception as exc:
+            if showing_progress:
+                if (
+                    isinstance(exc, SlackApiError)
+                    and exc.response["error"] == "message_not_found"
+                ):
+                    self.state.forget(channel, source_ts, None)
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
+                # A failed fetch or rejected first page should not leave a
+                # permanent loading indicator. Never post a second copy.
+                try:
+                    self.twitter_failure(
+                        context,
+                        source_ts,
+                        post_id,
+                        "I couldn’t finish unrolling this Twitter thread.",
+                    )
+                except Exception:
+                    trace.step("notice_failed")
             trace.step(
                 "stopped", "failed", "reply_failed" if not first else "partial_thread"
             )
             raise
         finally:
-            if source_ts:
-                self.state.release_twitter(channel, source_ts)
+            self.state.release_twitter(channel, source_ts)
             for ts, clips in uploads:
                 queue_videos(channel, ts, clips)
 

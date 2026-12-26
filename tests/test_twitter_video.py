@@ -164,7 +164,7 @@ class TwitterVideoTest(BotFixture):
         self.assertIsNone(self.state.claim_twitter("C", "reply"))
         self.client.reactions_add.assert_not_called()
         self.client.chat_postMessage.assert_called_once()
-        blocks = self.client.chat_postMessage.call_args.kwargs["blocks"]
+        blocks = self.client.chat_update.call_args.kwargs["blocks"]
         self.assertEqual(str(blocks).count("Video uploads separately"), 2)
         self.assertNotIn("View video on X", str(blocks))
         self.assertEqual(self.http.request.call_count, 1)
@@ -175,6 +175,40 @@ class TwitterVideoTest(BotFixture):
             self.assertIn(
                 f"Post {index} by @example", call_args.kwargs["initial_comment"]
             )
+
+    def test_thread_replaces_progress_before_video_download(self):
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
+        self.bot.media = Mock()
+        self.send(LINK, thread_ts="root")
+        self.bot.media.submit.assert_called_once()
+        self.client.files_getUploadURLExternal.assert_not_called()
+        self.client.chat_postMessage.assert_called_once()
+        self.assertIn("Unrolling", str(self.client.chat_postMessage.call_args))
+        self.client.chat_update.assert_called_once()
+        self.assertIn("Body 102", str(self.client.chat_update.call_args))
+        work, *args = self.bot.media.submit.call_args.args
+        with patch("bleau.replies.fetch_video", return_value=video_stream(b"video")):
+            work(*args)
+        self.client.chat_update.assert_called_once()
+        self.assertEqual(
+            self.client.files_completeUploadExternal.call_args.kwargs["thread_ts"],
+            "root",
+        )
+
+    def test_delete_during_update_does_not_restore_reply_or_upload_videos(self):
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
+        self.bot.media = Mock()
+
+        def delete(**kwargs):
+            self.click("twitter_delete")
+            return {"ts": kwargs["ts"]}
+
+        self.client.chat_update.side_effect = delete
+        self.send(LINK)
+        self.assertIsNone(self.state.lookup("C", "reply"))
+        self.assertIsNone(self.state.claim_twitter_tv("C", "reply"))
+        self.bot.media.submit.assert_not_called()
+        self.client.chat_postMessage.assert_called_once()
 
     def test_auto_includes_parent_videos_and_deduplicates_across_authors(self):
         original = tweet(101, [VIDEO1])

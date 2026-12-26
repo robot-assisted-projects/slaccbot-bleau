@@ -165,7 +165,7 @@ class Bot:
                 )
                 continue
             queue = self.media if decision.upload else self.quick
-            if decision.feature in ("threads", "bluesky", "twitter"):
+            if decision.feature in ("threads", "bluesky"):
                 queue = self.previews
             trace.step("queued")
             if not queue.submit(self.deliver, context, decision, trace):
@@ -249,16 +249,57 @@ class Bot:
             context, post_id = source
             trace = self.state.history.start(context, "twitter_thread", "x.com")
             trace.step("queued")
-            if not self.previews.submit(
+            if retry:
+                accepted = self.quick.submit(
+                    self.start_twitter, context, post_id, trace, ts
+                )
+            else:
+                # Older 🧵 reactions leave the original link reply intact.
+                accepted = self.previews.submit(
+                    self.replies.twitter_thread, context, ts, post_id, trace
+                )
+            if not accepted:
+                self.state.release_twitter(channel, ts)
+                trace.step("rejected", "failed", "queue_full")
+
+    def start_twitter(self, context, post_id, trace, ts=None):
+        """Show progress in the quick pool before waiting for a preview worker."""
+        channel = context.channel
+        handed_off = False
+        try:
+            trace.step("unrolling")
+            if ts and not self.state.lookup(channel, ts):
+                trace.step("stopped", "skipped", "source_deleted")
+                return
+            loading_ts = self.replies.twitter_progress(context, post_id, ts)
+            if not ts and not self.state.claim_twitter(channel, loading_ts):
+                trace.step("stopped", "skipped", "source_deleted")
+                return
+            ts = loading_ts
+            trace.step("preview_queued")
+            handed_off = self.previews.submit(
                 self.replies.twitter_thread,
                 context,
                 ts,
                 post_id,
                 trace,
-                self.queue_twitter_tv if retry else None,
-            ):
-                self.state.release_twitter(channel, ts)
+                self.queue_twitter_tv,
+            )
+            if not handed_off:
                 trace.step("rejected", "failed", "queue_full")
+                self.replies.twitter_failure(
+                    context,
+                    ts,
+                    post_id,
+                    "The preview queue is full. Please try again later.",
+                )
+        except Exception:
+            if trace.stage in ("unrolling", "preview_queued"):
+                trace.step("stopped", "failed", "reply_failed")
+            raise
+        finally:
+            if ts and not handed_off:
+                self.state.release_twitter(channel, ts)
 
     def queue_twitter_tv(self, channel, ts, clips=None, *, notice_ts=None):
         if source := self.state.claim_twitter_tv(channel, ts):
@@ -288,9 +329,7 @@ class Bot:
         if decision.feature == "twitter" and (
             post_id := twitter.post_id(decision.target)
         ):
-            return self.replies.twitter_thread(
-                context, None, post_id, trace, self.queue_twitter_tv
-            )
+            return self.start_twitter(context, post_id, trace)
         try:
             if decision.feature == "bluesky":
                 return self._bluesky(context, decision, trace)

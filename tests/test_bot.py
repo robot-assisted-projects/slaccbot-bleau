@@ -93,6 +93,10 @@ class BotTest(BotFixture):
         self.client.chat_postMessage.assert_called_once()
         reply = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual((reply["channel"], reply["thread_ts"]), ("C", "root"))
+        self.assertIn("Unrolling", reply["text"])
+        self.client.chat_update.assert_called_once()
+        reply = self.client.chat_update.call_args.kwargs
+        self.assertEqual((reply["channel"], reply["ts"]), ("C", "reply"))
         self.assertIn("xnotme.com/i/status/4", reply["text"])
         self.assertNotIn("b=2", str(reply))
         self.assertIn("Retry thread", str(reply["blocks"]))

@@ -19,8 +19,10 @@ FLOW = f"""Human channel messages only. Ignore bots, edits, retries and DMs.
 Ordinary links are deduplicated. Each listener has its own channel and user exclusions.
 Archive checks the configured publisher list and a nonempty path, not actual paywall
 status. Replies with archive.is/newest, removes query and fragment, never submits.
-Twitter or X post links automatically unroll via FxTwitter, earliest available
-post first. The twitter listener follows replies across authors and their
+For Twitter or X post links, Slaccbot posts an Unrolling message before the
+preview queue and edits it into the conversation or a retry notice. Deleting
+the progress message cancels the unroll. The twitter listener uses FxTwitter,
+earliest available post first, and follows replies across authors and their
 self-replies until they branch. Up to four Slack messages include bylines,
 reply targets, timestamps and available photos. Retry thread replaces a failed
 lookup. Other X links still become xnotme.com. Twitter videos from displayed

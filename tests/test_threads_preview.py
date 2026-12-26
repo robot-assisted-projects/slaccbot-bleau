@@ -152,6 +152,4 @@ class ThreadsPreviewTest(BotFixture):
         )
         self.connect.assert_not_called()
         self.client.chat_postMessage.assert_called_once()
-        self.assertIn(
-            "xnotme.com", self.client.chat_postMessage.call_args.kwargs["text"]
-        )
+        self.assertIn("xnotme.com", self.client.chat_update.call_args.kwargs["text"])
