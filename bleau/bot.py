@@ -203,7 +203,7 @@ class Bot:
         ):
             return
         action = actions[0].get("action_id")
-        if action == twitter_messages.OPEN:
+        if action in (twitter_messages.OPEN, twitter_messages.OPEN_XNOTME):
             return  # Slack opens the URL. Socket Mode has already acknowledged it.
         if self.state.lookup(channel, ts) != (channel, ts, None):
             return

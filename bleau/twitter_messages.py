@@ -132,6 +132,7 @@ DELETE = "twitter_delete"
 RETRY_THREAD = "twitter_retry_thread"
 RETRY_VIDEO = "twitter_retry_video"
 OPEN = "twitter_open"
+OPEN_XNOTME = "twitter_open_xnotme"
 
 
 @dataclass(frozen=True)
@@ -153,13 +154,16 @@ def _context(*elements):
     return {"type": "context", "elements": list(elements)}
 
 
-def actions(url=None, retry=None):
+def actions(post_path=None, retry=None):
     def button(label, action, **kwargs):
         return {"type": "button", "action_id": action, "text": _text(label), **kwargs}
 
     buttons = []
-    if url:
-        buttons.append(button("View on X", OPEN, url=url))
+    if post_path:
+        buttons.append(button("View on X", OPEN, url=f"https://x.com{post_path}"))
+        buttons.append(
+            button("View on xnotme", OPEN_XNOTME, url=f"https://xnotme.com{post_path}")
+        )
     if retry:
         label = "Retry videos" if retry == RETRY_VIDEO else "Retry thread"
         buttons.append(button(label, retry, style="primary"))
@@ -167,11 +171,11 @@ def actions(url=None, retry=None):
     return {"type": "actions", "elements": buttons}
 
 
-def notice(message, hint, *, url=None, retry=None):
+def notice(message, hint, *, post_path=None, retry=None):
     return [
         _section(message, "mrkdwn"),
         _context(_text(hint)),
-        actions(url, retry),
+        actions(post_path, retry),
     ]
 
 
@@ -260,7 +264,7 @@ def messages(posts, post_id, hint, *, upload_videos=True):
         p["id"]: (i, p["author"]["screen_name"]) for i, p in enumerate(posts, 1)
     }
     handle = positions[post_id][1]
-    url = f"https://x.com/{handle}/status/{post_id}"
+    post_path = f"/{handle}/status/{post_id}"
     count = len(posts)
     participants = len({p["author"]["id"] for p in posts})
     title = "Post on X" if count == 1 else f"🧵 Twitter thread · {count} posts"
@@ -318,7 +322,9 @@ def messages(posts, post_id, hint, *, upload_videos=True):
             footer = "This thread is too long to show in full here.\n" + hint
         elif index == 1 and parent_id(posts[0]):
             footer = "Some earlier posts were unavailable.\n" + hint
-        blocks.extend([_context(_text(footer)), actions(url)])
+        blocks.extend([_context(_text(footer)), actions(post_path)])
         yield Page(
-            f"{heading} · @{handle} · <{url}|View on X>\n{footer}", blocks, clips
+            f"{heading} · @{handle} · <https://x.com{post_path}|View on X>\n{footer}",
+            blocks,
+            clips,
         )

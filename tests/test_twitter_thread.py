@@ -77,7 +77,10 @@ class TwitterThreadTest(BotFixture):
         self.assertNotIn("Unrolling", str(post))
         self.assertIn("@example", post["text"])
         self.assertIn(HINT, post["text"])
-        self.assertNotIn("xnotme", str(post))
+        self.assertNotIn("xnotme", post["text"])
+        self.assertEqual(
+            str(post["blocks"]).count("https://xnotme.com/example/status/102"), 1
+        )
         self.assertNotIn("secret", str(post))
         self.assertIn("Body 102", str(post["blocks"]))
         self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
@@ -416,6 +419,11 @@ class TwitterThreadTest(BotFixture):
         failure = self.client.chat_update.call_args.kwargs
         self.assertIn("xnotme", failure["text"])
         self.assertIn("Retry thread", str(failure["blocks"]))
+        self.assertEqual(
+            [b["url"] for b in failure["blocks"][-1]["elements"] if "url" in b],
+            ["https://x.com/i/status/102", "https://xnotme.com/i/status/102"],
+        )
+        self.assertNotIn("Try xnotme", str(failure["blocks"]))
         self.assertEqual(failure["ts"], "reply")
         self.assertNotIn("Unrolling", str(failure))
         self.click(twitter_messages.RETRY_THREAD)
@@ -508,6 +516,9 @@ class TwitterThreadTest(BotFixture):
         pages = [self.client.chat_update.call_args, *posted[1:]]
         for page, ts in zip(pages, ids, strict=True):
             self.assertLessEqual(len(page.kwargs["blocks"]), 50)
+            self.assertIn(
+                "https://xnotme.com/example/status/102", str(page.kwargs["blocks"][-1])
+            )
             self.assertIn(HINT, page.kwargs["text"])
             self.assertIsNotNone(self.state.lookup("C", ts))
             for block in Block.parse_all(page.kwargs["blocks"]):
@@ -599,11 +610,14 @@ class TwitterThreadTest(BotFixture):
         )
         self.assertEqual(
             [e["action_id"] for e in blocks[-1]["elements"]],
-            ["twitter_open", "twitter_delete"],
+            ["twitter_open", "twitter_open_xnotme", "twitter_delete"],
         )
         self.assertEqual(
             blocks[-1]["elements"][0]["url"], "https://x.com/example/status/102"
         )
+        xnotme = blocks[-1]["elements"][1]
+        self.assertEqual(xnotme["text"]["text"], "View on xnotme")
+        self.assertEqual(xnotme["url"], "https://xnotme.com/example/status/102")
         for block in Block.parse_all(blocks):
             block.to_dict()
 
@@ -645,6 +659,7 @@ class TwitterThreadTest(BotFixture):
         self.click(delete, ts="unrecorded")
         self.click(delete, user={"id": "BOT"})
         self.click(twitter_messages.OPEN, event_id="open")
+        self.click(twitter_messages.OPEN_XNOTME, event_id="open-xnotme")
         self.click("other-action", event_id="unsupported")
         self.client.chat_delete.assert_not_called()
         self.click(delete)

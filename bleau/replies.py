@@ -144,15 +144,15 @@ class Replies:
     def twitter_failure(self, context, ts, post_id, reason):
         if not self.state.lookup(context.channel, ts):
             return
-        message = f"{reason} <https://xnotme.com/i/status/{post_id}|Try xnotme>"
+        post_path = f"/i/status/{post_id}"
         self.client.chat_update(
             channel=context.channel,
             ts=ts,
-            text=f"{message}\n{HINT}",
+            text=f"{reason} <https://xnotme.com{post_path}|Try xnotme>\n{HINT}",
             blocks=twitter_messages.notice(
-                message,
+                reason,
                 HINT,
-                url=f"https://x.com/i/status/{post_id}",
+                post_path=post_path,
                 retry=twitter_messages.RETRY_THREAD,
             ),
         )
