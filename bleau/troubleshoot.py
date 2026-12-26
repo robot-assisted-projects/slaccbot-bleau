@@ -7,7 +7,13 @@ from . import services
 from .diagnosis import describe_upload
 from .links import LINK, parse
 from .listeners import site_label
-from .media_limits import DOWNLOAD_LIMIT, IDLE_LIMIT, MAX_BYTES, TRANSFER_LIMIT
+from .media_limits import (
+    DOWNLOAD_LIMIT,
+    IDLE_LIMIT,
+    MAX_BYTES,
+    MAX_SIZE_LABEL,
+    TRANSFER_LIMIT,
+)
 
 FLOW = f"""Human channel messages only. Ignore bots, edits, retries and DMs.
 Ordinary links are deduplicated. Each listener has its own channel and user exclusions.
@@ -40,7 +46,7 @@ address could be obtained from the share link. Video requires a supported indivi
 post URL (YouTube, Instagram, TikTok, native Reddit video, Vimeo, Dailymotion,
 Streamable, Twitch clips/videos, Facebook). No generic websites or playlists.
 One media worker runs yt-dlp for at most {DOWNLOAD_LIMIT}s, no cookies or login, excludes
-live/upcoming, prefers 720p, requires MP4 <={MAX_BYTES // 1_000_000} MB ({MAX_BYTES:,} bytes) and a real video stream via
+live/upcoming, prefers 720p, requires MP4 <={MAX_SIZE_LABEL} ({MAX_BYTES:,} bytes) and a real video stream via
 ffprobe. Temporary files disappear after transfer. Bot requests an upload URL,
 streams the file in chunks ({TRANSFER_LIMIT}s total for sending, up to {IDLE_LIMIT}s per chunk), waits
 for a receipt, then shares in the thread. During transfer, sent_bytes is a

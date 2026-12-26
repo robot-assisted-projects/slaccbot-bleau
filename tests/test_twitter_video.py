@@ -213,7 +213,8 @@ class TwitterVideoTest(BotFixture):
         self.send(LINK, thread_ts="root")
         self.client.chat_postMessage.reset_mock()
         self.client.chat_postMessage.return_value = {"ts": "notice"}
-        body = FakeResponse(length=661_864_904)
+        size = MAX_BYTES + 256 * 1024**2
+        body = FakeResponse(length=size)
         with (
             patch(
                 "workers.threads_video.HTTPSConnection",
@@ -227,15 +228,13 @@ class TwitterVideoTest(BotFixture):
         self.client.chat_postMessage.assert_called_once_with(
             channel="C",
             thread_ts="root",
-            text=f"The Twitter video is 661.9 MB, over my 500 MB limit.\n{HINT}",
+            text=f"The Twitter video is 1.25 GB, over Slack’s 1 GB limit.\n{HINT}",
             unfurl_links=False,
             unfurl_media=False,
         )
         self.assertIsNotNone(self.state.lookup("C", "notice"))
         child = self.state.history.local("C", "root")["recent"][0]
-        self.assertEqual(
-            (child["reason"], child["file_bytes"]), ("too_large", 661_864_904)
-        )
+        self.assertEqual((child["reason"], child["file_bytes"]), ("too_large", size))
 
     def test_size_notice_handles_missing_or_barely_over_limit_sizes(self):
         self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
@@ -250,7 +249,7 @@ class TwitterVideoTest(BotFixture):
             for key in ("missing", "small"):
                 self.tv(key)
                 text = self.client.chat_postMessage.call_args.kwargs["text"]
-                self.assertIn("exceeds my 500 MB limit", text)
+                self.assertIn("exceeds Slack’s 1 GB limit", text)
                 self.assertNotIn("retry", text)
 
     def test_mixed_errors_share_one_safe_notice(self):
@@ -630,6 +629,13 @@ class TwitterVideoExtractionTest(BotFixture):
 
 
 class TwitterMediaWorkerTest(unittest.TestCase):
+    def test_direct_mp4_accepts_large_clips_up_to_slacks_limit(self):
+        from workers.threads_video import _size
+
+        for length in (661_864_904, 1_073_741_824):
+            with self.subTest(length=length):
+                self.assertEqual(_size(FakeResponse(length=length)), length)
+
     def test_downloads_twitter_mp4_through_proxy_and_requires_video(self):
         with TemporaryDirectory() as directory:
             tmp = Path(directory)

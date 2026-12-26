@@ -30,9 +30,9 @@ services:
     depends_on: [proxy]
     networks: [clips]
     cpus: 2.0
-    # tmpfs counts towards the memory limit. Leave room for yt-dlp and FFmpeg.
-    mem_limit: 2560m
-    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=1536m"]
+    # Allow for source tracks and the merged MP4, plus 1 GiB for yt-dlp and FFmpeg.
+    mem_limit: 4g
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=3g"]
   proxy:
     <<: *worker
     build: {context: ., target: proxy}

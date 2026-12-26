@@ -3,7 +3,7 @@
 import re
 
 from .diagnosis import CAUSES, STAGES
-from .media_limits import MAX_BYTES
+from .media_limits import MAX_BYTES, MAX_SIZE_LABEL, SLACK_GB
 
 PHOTO = re.compile(
     r"https://pbs\.twimg\.com/media/[a-zA-Z0-9_-]{1,128}\.(?:jpg|png|jpeg|gif)"
@@ -49,12 +49,11 @@ RETRYABLE = {
 
 def _video_error(reason, metrics):
     if reason == "too_large":
-        limit = MAX_BYTES / 1_000_000
         size = metrics.get("file_bytes")
         # Avoid displaying the same rounded size as the limit for a small overage.
-        if size and round(size / 1_000_000, 1) > limit:
-            return f"The Twitter video is {size / 1_000_000:,.1f} MB, over my {limit:g} MB limit."
-        return f"The Twitter video exceeds my {limit:g} MB limit."
+        if size and round(size / SLACK_GB, 2) > MAX_BYTES / SLACK_GB:
+            return f"The Twitter video is {size / SLACK_GB:,.2f} GB, over Slack’s {MAX_SIZE_LABEL} limit."
+        return f"The Twitter video exceeds Slack’s {MAX_SIZE_LABEL} limit."
     if reason in VIDEO_ERRORS:
         return VIDEO_ERRORS[reason]
     status = metrics.get("http_status")

@@ -1,6 +1,9 @@
 """Shared limits for the downloader, its proxy, and the Slack upload path."""
 
-MAX_BYTES = 500_000_000  # decimal MB
+# Slack calls one binary gigabyte "1 GB" in its upload dialog.
+SLACK_GB = 1024**3
+MAX_BYTES = SLACK_GB
+MAX_SIZE_LABEL = f"{MAX_BYTES / SLACK_GB:g} GB"
 CHUNK = 256 * 1024
 DOWNLOAD_LIMIT = 10 * 60
 TRANSFER_LIMIT = 20 * 60

@@ -66,7 +66,7 @@ def local_worker(handler, **options):
 
 class StreamingTest(BotFixture):
     def test_full_limit_stream_and_cleanup(self):
-        self.assertEqual(MAX_BYTES, 500_000_000)
+        self.assertEqual(MAX_BYTES, 1_073_741_824)
         self.assertEqual(TRANSFER_LIMIT, 1200)
         self.assertEqual(DOWNLOAD_LIMIT, 600)
         self.assertGreater(WORKER_TIMEOUT, DOWNLOAD_LIMIT)
@@ -82,7 +82,7 @@ class StreamingTest(BotFixture):
         first = last = None
 
         def consume(chunk):
-            # A recording mock here would retain all 500 MB.
+            # A recording mock here would retain the entire file.
             nonlocal sent, largest, first, last
             if not sent:
                 first = chunk[:4]
@@ -142,7 +142,7 @@ class StreamingTest(BotFixture):
                 factory.return_value.close.assert_called_once()
 
     def test_oversize_reason_survives_missing_or_invalid_worker_size(self):
-        for value in ("", "private", "500000000", "9" * 100, "661864904,123"):
+        for value in ("", "private", str(MAX_BYTES), "9" * 100, "661864904,123"):
             with (
                 self.subTest(value=value),
                 patch("bleau.services.worker_response") as worker,
