@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import BinaryIO
@@ -31,8 +32,9 @@ class MediaFailure(Exception):
         "validation_failed",
     }
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, file_bytes=None):
         self.reason = reason if reason in self.KNOWN else "download_failed"
+        self.file_bytes = file_bytes
         super().__init__(self.reason)
 
 
@@ -88,7 +90,13 @@ def fetch_video(url, *, threads=False):
         data["source"] = "threads"
     with worker_response("media", data, WORKER_TIMEOUT) as response:
         if response.status == 204:
-            raise MediaFailure(response.getheader("X-Bleau-Reason") or "no_video")
+            reason = response.getheader("X-Bleau-Reason") or "no_video"
+            size = None
+            if reason == "too_large":
+                raw = response.getheader("X-Bleau-File-Bytes", "")
+                if re.fullmatch(r"[0-9]{1,18}", raw) and int(raw) > MAX_BYTES:
+                    size = int(raw)
+            raise MediaFailure(reason, file_bytes=size)
         if (
             response.status != 200
             or response.getheader("Transfer-Encoding")
@@ -102,7 +110,7 @@ def fetch_video(url, *, threads=False):
         if size == 0:
             raise RuntimeError("empty media response")
         if size > MAX_BYTES:
-            raise MediaFailure("too_large")
+            raise MediaFailure("too_large", file_bytes=size)
         yield VideoStream(size, response)
 
 

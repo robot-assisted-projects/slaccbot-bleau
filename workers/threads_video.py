@@ -73,7 +73,7 @@ def _size(response):
     if not size:
         raise Rejected("download_failed")
     if size > MAX_BYTES:
-        raise Rejected("too_large")
+        raise Rejected("too_large", file_bytes=size)
     return size
 
 

@@ -12,7 +12,11 @@ from pathlib import Path
 
 
 class Rejected(Exception):
-    """A fixed reason code only. Never include worker output."""
+    """A fixed reason code and optional byte count. Never include worker output."""
+
+    def __init__(self, reason, *, file_bytes=None):
+        super().__init__(reason)
+        self.file_bytes = file_bytes
 
 
 def run(args, timeout, *, stdin=None, env=None, stderr=subprocess.DEVNULL):
@@ -90,6 +94,8 @@ def make_handler(
             except Rejected as exc:
                 self.send_response(204)
                 self.send_header("X-Bleau-Reason", str(exc))
+                if str(exc) == "too_large" and type(exc.file_bytes) is int:
+                    self.send_header("X-Bleau-File-Bytes", str(exc.file_bytes))
                 self.end_headers()
             except Exception as exc:
                 # A Slack rejection can cause the bot to close the stream early.

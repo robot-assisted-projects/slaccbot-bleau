@@ -204,8 +204,115 @@ class TwitterVideoTest(BotFixture):
         self.assertEqual(report["by_feature"]["twitter_tv"]["failed"], 1)
         notice = self.client.chat_postMessage.call_args.kwargs
         self.assertIn("1 of 2", notice["text"])
+        self.assertIn("no playable video track", notice["text"])
         self.assertIn("re-add", notice["text"])
         self.assertIn(HINT, notice["text"])
+
+    def test_oversize_worker_response_explains_size_in_one_thread_reply(self):
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
+        self.send(LINK, thread_ts="root")
+        self.client.chat_postMessage.reset_mock()
+        self.client.chat_postMessage.return_value = {"ts": "notice"}
+        body = FakeResponse(length=661_864_904)
+        with (
+            patch(
+                "workers.threads_video.HTTPSConnection",
+                return_value=FakeCDNConnection(body),
+            ),
+            local_workers(media.download, 1),
+        ):
+            self.tv()
+        self.assertEqual(body.data.tell(), 0)
+        self.client.files_getUploadURLExternal.assert_not_called()
+        self.client.chat_postMessage.assert_called_once_with(
+            channel="C",
+            thread_ts="root",
+            text=f"The Twitter video is 661.9 MB, over my 500 MB limit.\n{HINT}",
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+        self.assertIsNotNone(self.state.lookup("C", "notice"))
+        child = self.state.history.local("C", "root")["recent"][0]
+        self.assertEqual(
+            (child["reason"], child["file_bytes"]), ("too_large", 661_864_904)
+        )
+
+    def test_size_notice_handles_missing_or_barely_over_limit_sizes(self):
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
+        self.send(LINK, thread_ts="root")
+        with patch(
+            "bleau.replies.fetch_video",
+            side_effect=[
+                MediaFailure("too_large"),
+                MediaFailure("too_large", file_bytes=MAX_BYTES + 1),
+            ],
+        ):
+            for key in ("missing", "small"):
+                self.tv(key)
+                text = self.client.chat_postMessage.call_args.kwargs["text"]
+                self.assertIn("exceeds my 500 MB limit", text)
+                self.assertNotIn("retry", text)
+
+    def test_mixed_errors_share_one_safe_notice(self):
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1, VIDEO2]))
+        self.send(LINK, thread_ts="root")
+        self.client.chat_postMessage.reset_mock()
+        self.client.files_getUploadURLExternal.side_effect = SlackApiError(
+            "private credentials", {"error": "missing_scope"}
+        )
+        with patch(
+            "bleau.replies.fetch_video",
+            side_effect=[
+                MediaFailure("access_denied"),
+                video_stream(b"second"),
+            ],
+        ):
+            self.tv()
+        self.client.chat_postMessage.assert_called_once()
+        notice = self.client.chat_postMessage.call_args.kwargs
+        self.assertEqual(notice["thread_ts"], "root")
+        self.assertIn("Video 1 — X denied access", notice["text"])
+        self.assertIn(
+            "Video 2 — Slack says I’m missing a required file permission",
+            notice["text"],
+        )
+        self.assertNotIn("private", notice["text"])
+        self.assertNotIn("https://", notice["text"])
+
+    def test_unknown_slack_error_identifies_stage_without_leaking_text(self):
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
+        self.send(LINK, thread_ts="root")
+        self.client.files_getUploadURLExternal.side_effect = SlackApiError(
+            VIDEO1, {"error": "<!channel> private"}
+        )
+        with patch("bleau.replies.fetch_video", return_value=video_stream(b"v")):
+            self.tv()
+        text = self.client.chat_postMessage.call_args.kwargs["text"]
+        self.assertIn("asking Slack for an upload URL", text)
+        self.assertNotIn("private", text)
+        self.assertNotIn("<!channel>", text)
+        self.assertNotIn("https://", text)
+
+    def test_many_failed_videos_group_repeated_causes_in_one_reply(self):
+        videos = [VIDEO1.replace("one.mp4", f"{i}.mp4") for i in range(24)]
+        self.http.getresponse.return_value = response(tweet(102, videos))
+        self.send(LINK, thread_ts="root")
+        self.client.chat_postMessage.reset_mock()
+        with patch(
+            "bleau.replies.fetch_video",
+            side_effect=[
+                *[MediaFailure("timeout") for _ in range(23)],
+                MediaFailure("validation_failed"),
+            ],
+        ):
+            self.tv()
+        self.client.chat_postMessage.assert_called_once()
+        notice = self.client.chat_postMessage.call_args.kwargs["text"]
+        self.assertIn("24 of 24", notice)
+        self.assertIn("23 videos", notice)
+        self.assertEqual(notice.count("timed out"), 1)
+        self.assertIn("Video 24", notice)
+        self.assertIn("playable", notice)
 
     def test_queue_full_posts_retry_notice_in_original_thread(self):
         self.send(LINK, thread_ts="root")
@@ -255,6 +362,7 @@ class TwitterVideoTest(BotFixture):
             notice = self.client.chat_postMessage.call_args_list[1].kwargs
             self.assertEqual(notice["thread_ts"], "root")
             self.assertIn("1 of 2", notice["text"])
+            self.assertIn("X is temporarily limiting video downloads", notice["text"])
             self.assertIn("re-add", notice["text"])
             self.assertIn(HINT, notice["text"])
             self.tv("retry", user="member")
@@ -347,6 +455,12 @@ class TwitterVideoTest(BotFixture):
                 self.assertIn(
                     "1 of 2", self.client.chat_postMessage.call_args.kwargs["text"]
                 )
+                self.assertIn(
+                    "timed out"
+                    if key == "first"
+                    else "didn’t return the original video",
+                    self.client.chat_postMessage.call_args.kwargs["text"],
+                )
             self.assertNotIn("video.twimg.com/", "".join(self.state.db.iterdump()))
             self.tv("complete")
             self.tv("duplicate")
@@ -376,6 +490,10 @@ class TwitterVideoTest(BotFixture):
             self.tv("first")
             self.assertIn(
                 "unconfirmed", self.client.chat_postMessage.call_args.kwargs["text"]
+            )
+            self.assertIn(
+                "timed out while asking Slack to share",
+                self.client.chat_postMessage.call_args.kwargs["text"],
             )
             self.state.db.close()
             self.state = self.bot.state = self.bot.replies.state = State(path)

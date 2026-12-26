@@ -200,8 +200,8 @@ class Replies:
                 if not posts and not progress:
                     self.media_notice(
                         context,
-                        "I couldn’t retrieve this Twitter thread. Try removing and "
-                        "adding 📺 again later, or use the xnotme link above.",
+                        "FxTwitter didn’t return a public thread, so I couldn’t look "
+                        "for videos. Remove and re-add 📺 to retry later.",
                     )
                     trace.step("stopped", "failed", "thread_unavailable")
                     return
@@ -221,6 +221,7 @@ class Replies:
                 videos_requested=len(progress),
                 videos_uploaded=sum(done for _, _, done in progress),
             )
+            failures = {}
             trace.step("posting")
             for index, (clip, outstanding, done) in enumerate(progress, 1):
                 if not self.state.lookup(channel, source_ts):
@@ -255,14 +256,18 @@ class Replies:
                         )
                 except UploadFailed as exc:
                     child.metrics["failed_stage"] = child.stage
-                    child.step("stopped", "failed", str(exc))
+                    reason = str(exc)
+                    child.step("stopped", "failed", reason)
                 except MediaFailure as exc:
+                    reason = exc.reason
+                    if exc.file_bytes is not None:
+                        child.metrics["file_bytes"] = exc.file_bytes
                     outcome = (
                         "skipped"
-                        if exc.reason in {"no_output", "no_video", "too_large"}
+                        if reason in {"no_output", "no_video", "too_large"}
                         else "failed"
                     )
-                    child.step("stopped", outcome, exc.reason)
+                    child.step("stopped", outcome, reason)
                 except Exception:
                     reason = {
                         "checking_share": "share_unconfirmed",
@@ -275,7 +280,9 @@ class Replies:
                     trace.metrics["videos_uploaded"] += 1
                     trace.progress()
                     first = first or file_id
-            self._finish_twitter_tv(context, source_ts, trace, first)
+                    continue
+                failures[clip] = (reason, child.metrics)
+            self._finish_twitter_tv(context, source_ts, trace, first, failures)
         except Exception:
             trace.step(
                 "stopped", "failed", "reply_failed" if not first else "partial_media"
@@ -284,37 +291,25 @@ class Replies:
         finally:
             self.state.release_twitter_tv(channel, source_ts)
 
-    def _finish_twitter_tv(self, context, source_ts, trace, first):
+    def _finish_twitter_tv(self, context, source_ts, trace, first, failures):
         channel = context.channel
         progress = self.state.twitter_tv_progress(channel, source_ts)
         if not progress:
             trace.step("stopped", "skipped", "source_deleted")
             return
         # A short or empty retry response must never erase an earlier failure.
-        failed = sum(not file and not done for _, file, done in progress)
-        uncertain = sum(file is not None for _, file, _ in progress)
-        if not failed and not uncertain:
+        issues = []
+        for index, (clip, file, done) in enumerate(progress, 1):
+            if done:
+                continue
+            fallback = "share_unconfirmed" if file else "clip_missing"
+            reason, metrics = failures.get(clip, (fallback, {}))
+            issues.append((index, reason, metrics, file is not None))
+        if not issues:
             self.state.consume_twitter_tv(channel, source_ts)
             trace.step("posted", "success", reply_id=first)
             return
-        messages = []
-        if failed:
-            messages.append(
-                "I couldn't upload the Twitter thread video."
-                if len(progress) == 1
-                else f"I couldn't upload {failed} of {len(progress)} Twitter thread videos."
-            )
-        if uncertain:
-            messages.append(
-                "Slack hasn't confirmed every upload. Check this thread. "
-                "I'll check unconfirmed files again without sending another copy."
-            )
-        messages.append(
-            "Remove and re-add 📺 to retry failed videos and check pending uploads."
-            if failed
-            else "Remove and re-add 📺 to check again."
-        )
-        self.media_notice(context, " ".join(messages))
+        self.media_notice(context, twitter_messages.video_notice(len(progress), issues))
         trace.step("incomplete", "failed", "partial_media", reply_id=first)
 
     def _post_thread_page(self, channel, thread, text, blocks, *, fallback=None):

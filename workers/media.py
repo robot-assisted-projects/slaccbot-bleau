@@ -199,10 +199,10 @@ def _download(data, tmp):
 
 
 def _validated(path, *, require_mp4):
-    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+    if path.is_symlink() or not path.is_file() or not (size := path.stat().st_size):
         raise Rejected("no_output")
-    if path.stat().st_size > MAX_BYTES:
-        raise Rejected("too_large")
+    if size > MAX_BYTES:
+        raise Rejected("too_large", file_bytes=size)
     try:
         if has_video(path, require_mp4=require_mp4):
             return path

@@ -141,6 +141,25 @@ class StreamingTest(BotFixture):
                 response.read.assert_not_called()
                 factory.return_value.close.assert_called_once()
 
+    def test_oversize_reason_survives_missing_or_invalid_worker_size(self):
+        for value in ("", "private", "500000000", "9" * 100, "661864904,123"):
+            with (
+                self.subTest(value=value),
+                patch("bleau.services.worker_response") as worker,
+            ):
+                response = worker.return_value.__enter__.return_value
+                response.status = 204
+                response.getheader.side_effect = {
+                    "X-Bleau-Reason": "too_large",
+                    "X-Bleau-File-Bytes": value,
+                }.get
+                with self.assertRaises(MediaFailure) as error:
+                    with fetch_video("https://video.twimg.com/clip.mp4"):
+                        self.fail("invalid stream exposed")
+                self.assertEqual(error.exception.reason, "too_large")
+                self.assertIsNone(error.exception.file_bytes)
+                response.read.assert_not_called()
+
     def test_truncated_stream_never_finalizes(self):
         with patch("bleau.services.http.client.HTTPConnection") as factory:
             response = (
