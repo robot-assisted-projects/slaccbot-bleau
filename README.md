@@ -8,6 +8,7 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | --- | --- |
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
 | Twitter or X link | The corresponding xnotme.com URL. On post links, react with 🧵 to read the Twitter thread or 📺 to download its videos in Slack. |
+| Public Bluesky post | The author’s thread appears automatically with inline photos. Native videos follow as MP4 files in the same Slack thread. |
 | Public Threads post | The public embed link and available text, photos and videos. You can read the preview in Slack without a Threads account. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
 
@@ -18,6 +19,10 @@ For Twitter/X post links, Slaccbot also adds 📺 (`:tv:`) to its link reply. A 
 If Slack loses the final upload confirmation, check the thread and remove and re-add 📺. Slaccbot checks the saved file ID in the original channel and thread. It holds that clip until it can confirm the share, even across restarts. Other failed clips can still retry.
 
 FxTwitter can return incomplete threads. Private or deleted posts may be unavailable. If the lookup fails, remove and re-add your reaction to retry. Longer threads split across up to four Slack replies, each with its own ❌ control. The Slack copy is a snapshot and does not follow later edits or deletions on X.
+
+Paste a `bsky.app/profile/…/post/…` link anywhere in a channel or thread where the bot listens. Slaccbot looks up the shared post through [Bluesky’s public thread API](https://bsky.network/docs/bluesky-api/viewing-threads/) without signing in. You can share a post from the middle. Slaccbot follows the author’s connected posts in both directions, numbers them in order and stops where the author branches into multiple replies. It skips other people’s replies, quoted posts and external video cards. Private, deleted or missing posts can interrupt the thread. Long threads use up to four Slack replies and always include the shared post.
+
+Photos appear with their posts and include the author’s alt text when available. If Slack rejects the images, Slaccbot keeps the text and links to the photos. Each distinct native Bluesky video from the displayed posts gets a separate upload labeled with its post number. The media worker uses yt-dlp’s Bluesky extractor through the proxy and applies the usual 500 MB and video checks. Deleting a reply with ❌ cancels its queued clips. If a clip fails, Slaccbot tries the remaining clips and reports missing media.
 
 The Threads listener recognizes `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It removes tracking parameters and reads the public embed from www.threads.com without cookies or credentials. For short share links it asks Threads for the post address first. If Threads cannot resolve the share, the bot skips it. Private or deleted posts may be unavailable. The preview covers the original post and excludes quoted posts and replies.
 
@@ -78,7 +83,7 @@ docker compose up -d --build
 docker compose exec bot python -m bleau.status
 ```
 
-The helper writes individual Compose secret files inside a private, Git-ignored `secrets/` directory. Keep that directory mode 0700. Files are readable by the unprivileged container UID via individual read-only mounts. Recreate the affected services after rotating credentials. The base stack runs all four listeners without Pi or GitHub.
+The helper writes individual Compose secret files inside a private, Git-ignored `secrets/` directory. Keep that directory mode 0700. Files are readable by the unprivileged container UID via individual read-only mounts. Recreate the affected services after rotating credentials. The base stack runs all five listeners without Pi or GitHub.
 
 ### Slack permissions
 

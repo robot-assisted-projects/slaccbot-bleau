@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from urllib.parse import urljoin
 
-from bleau.links import parse, video_site
+from bleau.links import bluesky_post, parse, video_site
 from bleau.media_limits import CHUNK, DOWNLOAD_LIMIT, MAX_BYTES, STREAM_WRITE_TIMEOUT
 
 from .http_worker import Rejected, run, serve
@@ -123,13 +123,27 @@ def download(data, tmp):
 def _download(data, tmp):
     raw = data.get("url")
     url = parse(raw) if isinstance(raw, str) else None
-    if not url or url.scheme != "https" or not (site := video_site(url)):
+    if not url or url.scheme != "https":
         return None
-    target = reddit_post(url) if site == "reddit" else url.geturl()
-    if not target:
-        raise Rejected("reddit_resolution_failed")
-    # Restrict Reddit to its native extractor, so text/image/external posts stop here.
-    extractors = "Reddit" if site == "reddit" else "default,-generic"
+    filters = "!is_live & !is_upcoming"
+    if parts := bluesky_post(url):
+        # The Bluesky extractor can also find videos in quotes and external cards.
+        # Only accept the native video for the exact account and post we unrolled.
+        did, key = parts
+        target = f"https://bsky.app/profile/{did}/post/{key}"
+        if not did.startswith("did:") or raw != target:
+            return None
+        extractors = "Bluesky"
+        filters += f' & id = "{key}" & channel_id = "{did}"'
+    else:
+        site = video_site(url)
+        if not site:
+            return None
+        target = reddit_post(url) if site == "reddit" else url.geturl()
+        if not target:
+            raise Rejected("reddit_resolution_failed")
+        # Restrict Reddit to its native extractor, so text/image/external posts stop here.
+        extractors = "Reddit" if site == "reddit" else "default,-generic"
     args = [
         "yt-dlp",
         "--ignore-config",
@@ -156,7 +170,7 @@ def _download(data, tmp):
         "1",
         "--abort-on-unavailable-fragments",
         "--match-filters",
-        "!is_live & !is_upcoming",
+        filters,
         "-S",
         "res:720,vcodec:h264,acodec:aac",
         "-f",

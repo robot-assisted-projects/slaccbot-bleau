@@ -1,10 +1,11 @@
 """Only recorded listener replies accept deletion or expansion reactions."""
 
 import time
+from dataclasses import dataclass
 
 from slack_sdk.errors import SlackApiError
 
-from . import fxtwitter, twitter_messages, twitter_videos
+from . import bluesky_messages, fxtwitter, twitter_messages, twitter_videos
 from .services import MediaFailure, fetch_video
 from .uploads import UploadFailed, upload
 
@@ -13,6 +14,13 @@ PHOTOS_PER_PAGE = 48
 HINT = "react with ❌ to delete this reply"
 THREAD_HINT = "react with :thread: to post the Twitter thread to this Slack thread"
 TV_HINT = "react with :tv: to download videos from this Twitter thread"
+
+
+@dataclass(frozen=True)
+class Clip:
+    source_ts: str
+    url: str
+    caption: str = ""
 
 
 def post(client, channel, text, thread=None, *, blocks=None):
@@ -100,6 +108,38 @@ class Replies:
     def media_notice(self, context, message):
         reply = post(self.client, context.channel, f"{message}\n{HINT}", context.thread)
         self.state.save(context.channel, reply["ts"])
+
+    def bluesky_thread(self, context, thread, trace):
+        def fallback(blocks):
+            trace.metrics["images_failed"] += sum(b["type"] == "image" for b in blocks)
+            return bluesky_messages.photo_links(blocks)
+
+        trace.step("posting")
+        first = None
+        clips = []
+        for page in bluesky_messages.messages(thread, HINT):
+            if first:
+                time.sleep(1)
+            try:
+                reply = self._post_thread_page(
+                    context.channel,
+                    context.thread,
+                    page.text,
+                    page.blocks,
+                    fallback=fallback,
+                )
+            except Exception:
+                if not first:
+                    raise
+                # Keep the clips from pages that Slack already accepted.
+                trace.metrics["partial_thread"] = True
+                break
+            ts = reply["ts"]
+            self.state.save(context.channel, ts)
+            first = first or ts
+            trace.metrics["unavailable"] += page.unavailable
+            clips.extend(Clip(ts, url, caption) for url, caption in page.videos)
+        return first, clips
 
     def twitter_thread(self, context, source_ts, post_id, trace):
         channel, thread = context.channel, context.thread
@@ -277,7 +317,7 @@ class Replies:
         self.media_notice(context, " ".join(messages))
         trace.step("incomplete", "failed", "partial_media", reply_id=first)
 
-    def _post_thread_page(self, channel, thread, text, blocks):
+    def _post_thread_page(self, channel, thread, text, blocks, *, fallback=None):
         try:
             return post(self.client, channel, text, thread, blocks=blocks)
         except SlackApiError as exc:
@@ -287,7 +327,8 @@ class Replies:
             without_images = [b for b in blocks if b["type"] != "image"]
             if len(without_images) == len(blocks):
                 raise
-            return post(self.client, channel, text, thread, blocks=without_images)
+            retry = fallback(blocks) if fallback else without_images
+            return post(self.client, channel, text, thread, blocks=retry)
 
     @staticmethod
     def _share_ts(channel, thread, uploaded):
@@ -300,7 +341,9 @@ class Replies:
         ts = self._share_ts(channel, thread, uploaded)
         self.state.save(channel, ts, uploaded["id"], tv_clip=tv_clip)
 
-    def video(self, channel, thread, url, trace, *, threads=False, tv_clip=None):
+    def video(
+        self, channel, thread, url, trace, *, threads=False, tv_clip=None, caption=""
+    ):
         def record_share(file_id):
             self.state.twitter_tv_sharing(channel, *tv_clip, file_id)
 
@@ -312,7 +355,7 @@ class Replies:
                 media,
                 channel,
                 thread,
-                HINT,
+                f"{caption}\n{HINT}" if caption else HINT,
                 trace,
                 record_share=record_share if tv_clip else None,
             )

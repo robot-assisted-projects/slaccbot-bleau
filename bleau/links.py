@@ -7,6 +7,10 @@ LINK = re.compile(
     r'<(https?://[^<>|\s]+)(?:\|[^<>]*)?>|(?<![\w@/])(https?://[^\s<>"|]+)',
     re.IGNORECASE,
 )
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+BSKY_HANDLE = re.compile(rf"(?:{_LABEL}\.)+(?=[a-z]){_LABEL}")
+BSKY_DID = re.compile(rf"did:(?:plc:[a-z2-7]{{24}}|web:{BSKY_HANDLE.pattern})")
+BSKY_KEY = re.compile(r"[a-zA-Z0-9_]{1,64}")
 
 
 def parse(raw: str) -> SplitResult | None:
@@ -37,6 +41,20 @@ def links(text: str):
 
 def domain(url: SplitResult, host: str) -> bool:
     return url.netloc == host or url.netloc.endswith("." + host)
+
+
+def bluesky_post(url: SplitResult) -> tuple[str, str] | None:
+    """Only individual posts. Also accept URL-encoded colons in account DIDs."""
+    if url.netloc not in ("bsky.app", "www.bsky.app"):
+        return None
+    match = re.fullmatch(r"/profile/([^/]{1,261})/post/([^/]+)/?", url.path)
+    if not match or not BSKY_KEY.fullmatch(match[2]) or not match[1].isascii():
+        return None
+    actor = match[1].lower().replace("%3a", ":")
+    if BSKY_DID.fullmatch(actor) or (
+        len(actor) <= 253 and BSKY_HANDLE.fullmatch(actor)
+    ):
+        return actor, match[2]
 
 
 def video_site(url: SplitResult) -> str | None:

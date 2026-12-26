@@ -18,8 +18,14 @@ to its reply. A member clicking or adding :thread: asks FxTwitter for the
 author's public thread once per link reply. twitter_thread tracks that request.
 Photos may appear inline. Results can be incomplete and span up to four replies.
 reaction_failed means the bot could not add the emoji. Add it manually.
-For thread_unavailable, remove and add the reaction to retry. partial_thread
-means Slack received only some replies. Threads supports threads.com and
+For Twitter thread_unavailable, remove and add the reaction to retry.
+Bluesky bsky.app/profile/.../post/... links automatically show the author's
+connected public posts in order with inline photos, up to four Slack replies.
+No reaction is needed. The thread stops at ambiguous branches. Each bluesky_video
+record covers a distinct native clip uploaded separately in the same Slack thread.
+Quotes and external cards are skipped. For Bluesky thread_unavailable, check
+the public link and share it again later. partial_thread means Slack received
+only some replies. Threads supports threads.com and
 threads.net /@handle/post/, /t/ and /share/ links. It reads the public embed
 without signing in. preview_ready means the reply includes post text, media_only
 means photos or videos without text, and link_only means only the link was available.

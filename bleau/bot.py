@@ -5,12 +5,12 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 
-from . import activity, threads_preview
+from . import activity, bluesky, threads_preview
 from .changes import ApprovalRequired, draft_failure
 from .channels import Channels
 from .diagnostics import Context
 from .listeners import decisions, twitter
-from .replies import Replies, post
+from .replies import Clip, Replies, post
 from .services import MediaFailure
 from .troubleshoot import Troubleshooter
 from .uploads import UploadFailed
@@ -165,7 +165,7 @@ class Bot:
                 )
                 continue
             queue = self.media if decision.upload else self.quick
-            if decision.feature == "threads":
+            if decision.feature in ("threads", "bluesky"):
                 queue = self.previews
             trace.step("queued")
             if not queue.submit(self.deliver, context, decision, trace):
@@ -241,6 +241,8 @@ class Bot:
         if decision.upload:
             return self._video(context, decision.target, trace)
         try:
+            if decision.feature == "bluesky":
+                return self._bluesky(context, decision, trace)
             if decision.feature == "threads":
                 self._threads(context, decision, trace)
                 return
@@ -256,6 +258,21 @@ class Bot:
             raise
         trace.step("posted", "success", reply_id=reply_id)
 
+    def _bluesky(self, context, decision, trace):
+        trace.step("fetching_thread")
+        thread = bluesky.read(decision.target)
+        if not thread:
+            trace.step("posting")
+            self.replies.media_notice(
+                context,
+                f"I couldn’t read this public thread. <{decision.target}|Open on Bluesky>",
+            )
+            trace.step("stopped", "failed", "thread_unavailable")
+            return
+        trace.metrics.update(unavailable=0, images_failed=0)
+        reply_id, clips = self.replies.bluesky_thread(context, thread, trace)
+        self._queue_videos(context, decision, clips, reply_id, trace)
+
     def _threads(self, context, decision, trace):
         trace.step("reading_embed")
         embed = threads_preview.read_post(decision.target)
@@ -268,70 +285,93 @@ class Bot:
             trace.step("media_only")
         else:
             trace.step("link_only")
-        trace.metrics.update(
-            unavailable=embed.unavailable,
-            images_failed=0,
-            videos_requested=len(embed.videos),
-            videos_uploaded=0,
-        )
+        trace.metrics.update(unavailable=embed.unavailable, images_failed=0)
         reply_id = self.replies.threads_post(context, embed, trace)
-        if not embed.videos:
-            self._finish_threads(context, reply_id, trace)
+        clips = [Clip(reply_id, url) for url in embed.videos]
+        self._queue_videos(context, decision, clips, reply_id, trace)
+
+    def _queue_videos(self, context, decision, clips, reply_id, trace):
+        trace.metrics.update(videos_requested=len(clips), videos_uploaded=0)
+        if not clips:
+            self._finish_preview(context, decision.feature, reply_id, trace)
             return
-        # Hand the whole carousel to the media queue in a single slot. Only
+        # Hand the whole preview to the media queue in a single slot. Only
         # that job owns the parent trace once submission succeeds.
         trace.step("videos_queued", reply_id=reply_id)
         if not self.media.submit(
-            self._threads_videos, context, decision.site, embed.videos, reply_id, trace
+            self._preview_videos, context, decision, clips, reply_id, trace
         ):
-            self._finish_threads(context, reply_id, trace, queue_full=True)
+            self._finish_preview(
+                context, decision.feature, reply_id, trace, queue_full=True
+            )
 
-    def _threads_videos(self, context, site, videos, reply_id, trace):
-        for index, url in enumerate(videos, 1):
-            if not self.state.lookup(context.channel, reply_id):
-                trace.step("stopped", "skipped", "source_deleted")
-                return
-            child = self.state.history.start(context, "threads_video", site)
+    def _preview_videos(self, context, decision, clips, reply_id, trace):
+        feature = decision.feature
+        for index, clip in enumerate(clips, 1):
+            if not self.state.lookup(context.channel, clip.source_ts):
+                trace.metrics.setdefault("videos_cancelled", 0)
+                trace.metrics["videos_cancelled"] += 1
+                continue
+            child = self.state.history.start(context, f"{feature}_video", decision.site)
             child.metrics["video_index"] = index
-            if self._video(context, url, child, threads=True):
+            if self._video(
+                context,
+                clip.url,
+                child,
+                threads=feature == "threads",
+                caption=clip.caption,
+            ):
                 trace.metrics["videos_uploaded"] += 1
                 trace.progress()
-        self._finish_threads(context, reply_id, trace)
+        self._finish_preview(context, feature, reply_id, trace)
 
-    def _finish_threads(self, context, reply_id, trace, *, queue_full=False):
+    def _finish_preview(self, context, feature, reply_id, trace, *, queue_full=False):
         counts = trace.metrics
-        requested = counts["videos_requested"]
+        requested = counts["videos_requested"] - counts.get("videos_cancelled", 0)
+        if counts.get("videos_cancelled") and not requested:
+            trace.step("stopped", "skipped", "source_deleted")
+            return
         missing = requested - counts["videos_uploaded"]
+        name = "Bluesky" if feature == "bluesky" else "Threads"
         notices = []
+        if counts.get("partial_thread"):
+            notices.append("I couldn’t post the rest of this Bluesky thread.")
         if counts["unavailable"]:
-            notices.append("Some media was unavailable in the public Threads embed.")
+            notices.append(f"Some media was unavailable in the public {name} post.")
         if counts["images_failed"]:
-            notices.append("Slack couldn't display some Threads photos.")
+            notices.append(f"Slack couldn't display some {name} photos.")
         if queue_full:
             notices.append(
-                "The video queue is full, so I couldn't upload the Threads videos."
+                f"The video queue is full, so I couldn't upload the {name} videos."
             )
         elif missing:
             videos = (
-                "the Threads video"
+                f"the {name} video"
                 if requested == 1
-                else f"{missing} of {requested} Threads videos"
+                else f"{missing} of {requested} {name} videos"
             )
             notices.append(f"I couldn't confirm delivery of {videos}.")
         if not notices:
             trace.step("posted", "success", reply_id=reply_id)
             return
         reason = "queue_full" if queue_full else "partial_media"
+        if counts.get("partial_thread"):
+            reason = "partial_thread"
         trace.step("incomplete", "failed", reason, reply_id=reply_id)
         try:
             self.replies.media_notice(context, " ".join(notices))
         except Exception:
             trace.step("notice_failed", "failed", reason, reply_id=reply_id)
 
-    def _video(self, context, url, trace, *, threads=False):
+    def _video(self, context, url, trace, *, threads=False, caption=""):
         try:
             reply_id = self.replies.video(
-                context.channel, context.thread, url, trace, threads=threads
+                context.channel,
+                context.thread,
+                url,
+                trace,
+                threads=threads,
+                caption=caption,
             )
         except UploadFailed as exc:
             trace.metrics["failed_stage"] = trace.stage

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from urllib.parse import SplitResult
 
 from ..links import domain, links, video_site
-from . import archive, threads, twitter, video
+from . import archive, bluesky, threads, twitter, video
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,7 @@ class Listener:
 LISTENERS = (
     Listener("archive", archive.match),
     Listener("twitter", twitter.match),
+    Listener("bluesky", bluesky.match),
     Listener("threads", threads.match),
     Listener("video", video.match, upload=True),
 )
@@ -45,6 +46,7 @@ def site_label(url, settings):
     for host in (
         "twitter.com",
         "x.com",
+        "bsky.app",
         *threads.DOMAINS,
         *settings["archive"]["publishers"],
     ):
