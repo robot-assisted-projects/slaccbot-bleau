@@ -3,6 +3,7 @@
 import re
 
 from .diagnosis import CAUSES, STAGES
+from .fxtwitter import parent_id
 from .media_limits import MAX_BYTES, MAX_SIZE_LABEL, SLACK_GB
 
 PHOTO = re.compile(
@@ -160,34 +161,60 @@ def _blocks(post, number, count):
         yield _section(f"<https://x.com/i/status/{post['id']}|{label}>", "mrkdwn")
 
 
+def _byline(post, positions, post_id):
+    handle = post["author"]["screen_name"]
+    number = positions[post["id"]]
+    url = f"https://x.com/{handle}/status/{post['id']}"
+    title = f"*<{url}|@{handle}>*  ·  {number}/{len(positions)}"
+    parent = positions.get(parent_id(post))
+    if parent and parent != number - 1:
+        title += f"  ·  Reply to post {parent}"
+    if post["id"] == post_id:
+        title += "  ·  Shared post"
+    return _section(title, "mrkdwn")
+
+
 def messages(posts, post_id, hint):
-    """Leave room for the author and deletion hint within Slack's 50 blocks."""
-    handle = posts[0]["author"]["screen_name"]
+    """Keep the shared post visible even when its ancestors fill several pages."""
+    positions = {post["id"]: i for i, post in enumerate(posts, 1)}
+    handle = posts[positions[post_id] - 1]["author"]["screen_name"]
+    mixed = len({post["author"]["id"] for post in posts}) > 1
+    title = "Twitter conversation" if mixed else f"<https://x.com/{handle}|@{handle}>"
     label = f"{len(posts)} posts" if len(posts) > 1 else "1 post"
-    header = f"🧵 *<https://x.com/{handle}|@{handle}>*  ·  {label}  ·  <https://x.com/{handle}/status/{post_id}|View on X>"
+    header = f"🧵 *{title}*  ·  {label}  ·  <https://x.com/{handle}/status/{post_id}|View on X>"
     pages = [[]]
     size = 0
-    truncated = False
+    anchor_page = 0
     for i, post in enumerate(posts, 1):
-        for block in _blocks(post, i, len(posts)):
+        blocks = list(_blocks(post, i, 1 if mixed else len(posts)))
+        if mixed:
+            blocks.insert(0, _byline(post, positions, post_id))
+        # Keep each byline, body and photos together when they fit on one page.
+        length = sum(len(b.get("text", {}).get("text", "")) for b in blocks)
+        if pages[-1] and (len(pages[-1]) + len(blocks) > 48 or size + length > 12000):
+            pages.append([])
+            size = 0
+        if post["id"] == post_id:
+            anchor_page = len(pages) - 1
+        for block in blocks:
             length = len(block.get("text", {}).get("text", ""))
             if len(pages[-1]) >= 48 or size + length > 12000:
-                if len(pages) == MAX_MESSAGES:
-                    truncated = True
-                    break
                 pages.append([])
                 size = 0
             pages[-1].append(block)
             size += length
-        if truncated:
-            break
-    for index, page in enumerate(pages, 1):
+
+    start = max(0, anchor_page + 1 - MAX_MESSAGES)
+    selected = pages[start : start + MAX_MESSAGES]
+    for index, page in enumerate(selected, 1):
         title = header
-        if len(pages) > 1:
-            title += f"  ·  Part {index}/{len(pages)}"
+        if len(selected) > 1:
+            title += f"  ·  Part {index}/{len(selected)}"
         footer = hint
-        if truncated and index == len(pages):
+        if len(pages) > MAX_MESSAGES and index == len(selected):
             footer = "This thread is too long to show in full here.\n" + hint
+        elif index == 1 and parent_id(posts[0]):
+            footer = "Some earlier posts were unavailable.\n" + hint
         yield (
             f"{title}\n{footer}",
             [

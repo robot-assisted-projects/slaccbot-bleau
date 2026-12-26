@@ -1,4 +1,4 @@
-"""Read connected public self-replies from FxTwitter's bounded thread endpoint."""
+"""Read a public reply chain and its authors' threads from FxTwitter."""
 
 import json
 import re
@@ -52,7 +52,7 @@ def _page(post_id):
     return [anchor, *(posts if isinstance(posts, list) else [])]
 
 
-def _parent(post):
+def parent_id(post):
     reply = post.get("replying_to")
     if isinstance(reply, dict) and isinstance(parent := reply.get("status"), str):
         # Twitter IDs increase over time. Reject cycles and malformed edges.
@@ -60,48 +60,73 @@ def _parent(post):
             return parent
 
 
-def _chain(posts, post_id):
-    """Walk through the shared post, stopping at gaps or ambiguous branches."""
+def _threads(posts, post_id):
+    """Follow exact parents across authors. Only follow self-replies forward."""
     children = {}
     for key, post in posts.items():
-        parent = _parent(post)
-        if parent in posts:
+        parent = parent_id(post)
+        if parent in posts and posts[parent]["author"]["id"] == post["author"]["id"]:
             children.setdefault(parent, []).append(key)
-    chain = [posts[post_id]]
-    while (parent := _parent(chain[-1])) in posts:
-        chain.append(posts[parent])
-    chain.reverse()
-    key = post_id
-    while len(children.get(key, [])) == 1:
-        key = children[key][0]
-        chain.append(posts[key])
-    return chain
+    path = [posts[post_id]]
+    while (parent := parent_id(path[-1])) in posts:
+        path.append(posts[parent])
+
+    # A reply can refer to the middle of another author's thread. Finish
+    # that thread before showing the reply, without including sibling replies.
+    threads = []
+    for post in reversed(path):
+        if not threads or threads[-1][-1]["author"]["id"] != post["author"]["id"]:
+            threads.append([])
+        threads[-1].append(post)
+    for thread in threads:
+        while len(next_ids := children.get(thread[-1]["id"], [])) == 1:
+            thread.append(posts[next_ids[0]])
+    return threads
 
 
-def read(post_id):
-    """Long threads can have different windows at the start, middle and end."""
+def _cursors(threads, include_context):
+    first = threads[0][0]
+    if parent := parent_id(first):
+        # Long pages can cut off earlier self-replies. A short page may
+        # omit the parent entirely, in which case look it up by ID.
+        if len(threads[0]) >= 30 or not include_context:
+            yield first["id"]
+        if include_context:
+            yield parent
+    for thread in reversed(threads):
+        if len(thread) >= 30:
+            yield thread[-1]["id"]
+        if thread is not threads[0]:
+            # FxTwitter may only show the path to the shared post. Ask for
+            # the other author's thread at the point where the two meet.
+            yield parent_id(thread[0])
+
+
+def read(post_id, *, include_context=True):
+    """Bound the entire conversation to four requests, including gap filling."""
     posts = {}
     seen = set()
     cursor = post_id
-    chain = []
+    threads = []
     for _ in range(4):
         seen.add(cursor)
         page = _page(cursor)
-        if not page:
+        if page and (
+            cursor not in posts
+            or page[0]["author"]["id"] == posts[cursor]["author"]["id"]
+        ):
+            author_id = posts.get(post_id, page[0])["author"]["id"]
+            for post in page:
+                if _valid(post) and (
+                    include_context or post["author"]["id"] == author_id
+                ):
+                    posts.setdefault(post["id"], post)
+            threads = _threads(posts, post_id)
+        if not threads:
             break
-        author_id = page[0]["author"]["id"]
-        if posts and posts[post_id]["author"]["id"] != author_id:
+        cursor = next(
+            (key for key in _cursors(threads, include_context) if key not in seen), None
+        )
+        if not cursor:
             break
-        for post in page:
-            if _valid(post) and post["author"]["id"] == author_id:
-                posts.setdefault(post["id"], post)
-        chain = _chain(posts, post_id)
-        first, last = chain[0], chain[-1]
-        # The first page can stop after 30 replies even when more exist.
-        if _parent(first) and first["id"] not in seen:
-            cursor = first["id"]
-        elif len(chain) >= 30 and last["id"] not in seen:
-            cursor = last["id"]
-        else:
-            break
-    return chain
+    return [post for thread in threads for post in thread]

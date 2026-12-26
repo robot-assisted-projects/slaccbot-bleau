@@ -21,7 +21,10 @@ def tweet(n, parent=None, text=None, author="42"):
         "type": "status",
         "id": str(n),
         "text": text or f"Body {n}",
-        "author": {"id": author, "screen_name": "example"},
+        "author": {
+            "id": author,
+            "screen_name": "example" if author == "42" else f"user{author}",
+        },
         "replying_to": {"status": str(parent)} if parent else None,
     }
 
@@ -168,6 +171,117 @@ class TwitterThreadTest(BotFixture):
         )
         for value in ("secret", "Body 101", "example", "https://", "<!channel>"):
             self.assertNotIn(value, " ".join(self.state.db.iterdump()))
+
+    def test_returning_author_keeps_the_intervening_reply(self):
+        original = tweet(100)
+        reply = tweet(101, 100, "Context <!channel>", author="7")
+        reply["media"] = {"photos": [{"url": PHOTO}]}
+        shared = tweet(102, 101)
+        posts = [shared, tweet(104, 102, author="8"), reply, original, tweet(103, 102)]
+        self.http.getresponse.side_effect = [
+            response(shared, posts),
+            response(reply, [original, reply]),
+            response(original),
+        ]
+        self.send(LINK, thread_ts="root")
+        self.react()
+        msg = self.client.chat_postMessage.call_args.kwargs
+        self.assertEqual(msg["thread_ts"], "root")
+        self.assertIn("4 posts", msg["text"])
+        self.assertNotIn("<!channel>", msg["text"])
+        blocks = msg["blocks"]
+        self.assertIn("example/status/100|@example", blocks[1]["text"]["text"])
+        self.assertEqual(blocks[2]["text"]["text"], "Body 100")
+        self.assertIn("user7/status/101|@user7", blocks[3]["text"]["text"])
+        self.assertEqual(
+            blocks[4]["text"], {"type": "plain_text", "text": "Context <!channel>"}
+        )
+        self.assertEqual(blocks[5]["image_url"], PHOTO)
+        self.assertIn("Shared post", blocks[6]["text"]["text"])
+        self.assertEqual(blocks[7]["text"]["text"], "Body 102")
+        self.assertEqual(blocks[9]["text"]["text"], "Body 103")
+        self.assertNotIn("Body 104", str(blocks))
+        for block in Block.parse_all(blocks):
+            block.validate_json()
+
+    def test_fetch_missing_parent_and_unroll_its_own_thread_before_reply(self):
+        parent = tweet(99, 98, author="7")
+        self.http.getresponse.side_effect = [
+            response(tweet(102, 99), [tweet(103, 102)]),
+            response(
+                parent,
+                [
+                    tweet(98, author="7"),
+                    parent,
+                    tweet(100, 99, author="7"),
+                    tweet(101, 99, author="8"),
+                ],
+            ),
+        ]
+        self.send(LINK)
+        self.react()
+        self.assertEqual(
+            [c.args[1] for c in self.http.request.call_args_list],
+            ["/2/thread/102", "/2/thread/99"],
+        )
+        msg = self.client.chat_postMessage.call_args.kwargs
+        self.assertIn("example/status/102|View on X", msg["text"])
+        self.assertIn("Reply to post 2", str(msg["blocks"]))
+        self.assertEqual(
+            [
+                b["text"]["text"]
+                for b in msg["blocks"]
+                if b.get("text", {}).get("type") == "plain_text"
+            ],
+            ["Body 98", "Body 99", "Body 100", "Body 102", "Body 103"],
+        )
+
+    def test_context_expansion_stops_at_ambiguous_self_replies(self):
+        parent = tweet(99, author="7")
+        self.http.getresponse.side_effect = [
+            response(tweet(102, 99), [parent]),
+            response(parent, [tweet(100, 99, author="7"), tweet(101, 99, author="7")]),
+        ]
+        self.assertEqual([post["id"] for post in fxtwitter.read("102")], ["99", "102"])
+
+    def test_missing_or_protected_parent_preserves_shared_post(self):
+        private = tweet(101, author="7")
+        private["author"]["protected"] = True
+        for result in (TimeoutError(), response(private), response(tweet(100))):
+            self.http.getresponse.side_effect = [response(tweet(102, 101)), result]
+            posts = fxtwitter.read("102")
+            self.assertEqual(posts, [tweet(102, 101)])
+            text, blocks = next(twitter_messages.messages(posts, "102", HINT))
+            self.assertIn("earlier posts were unavailable", text)
+            self.assertIn("Body 102", str(blocks))
+
+    def test_context_requests_are_bounded_and_video_lookup_stays_author_only(self):
+        self.http.getresponse.side_effect = [
+            response(tweet(i, i - 1, author=str(i))) for i in range(102, 98, -1)
+        ]
+        self.assertEqual(
+            [p["id"] for p in fxtwitter.read("102")], ["99", "100", "101", "102"]
+        )
+        self.assertEqual(self.http.request.call_count, 4)
+        self.http.getresponse.side_effect = [
+            response(tweet(102, 101), [tweet(101, author="7"), tweet(103, 102)])
+        ]
+        self.assertEqual(
+            fxtwitter.read("102", include_context=False),
+            [tweet(102, 101), tweet(103, 102)],
+        )
+
+    def test_long_reply_chain_keeps_shared_post_and_byline_together(self):
+        posts = [tweet(i, i - 1, author=str(i)) for i in range(1, 105)]
+        pages = list(twitter_messages.messages(posts, "104", HINT))
+        self.assertEqual(len(pages), twitter_messages.MAX_MESSAGES)
+        self.assertIn("too long", pages[-1][0])
+        self.assertIn("Shared post", pages[-1][1][-3]["text"]["text"])
+        self.assertEqual(pages[-1][1][-2]["text"]["text"], "Body 104")
+        for _, blocks in pages:
+            self.assertLessEqual(len(blocks), 50)
+            self.assertEqual(blocks[1]["text"]["type"], "mrkdwn")
+            self.assertEqual(blocks[-2]["text"]["type"], "plain_text")
 
     def test_preview_queue_full_and_simultaneous_clicks(self):
         self.send(LINK)

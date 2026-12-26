@@ -193,7 +193,7 @@ class Replies:
             # A pending Slack share can be checked without contacting FxTwitter.
             if not progress or any(not done and not file for _, file, done in progress):
                 trace.step("fetching_thread")
-                posts = fxtwitter.read(post_id)
+                posts = fxtwitter.read(post_id, include_context=False)
                 if not self.state.lookup(channel, source_ts):
                     trace.step("stopped", "skipped", "source_deleted")
                     return
