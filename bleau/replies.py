@@ -5,12 +5,11 @@ from dataclasses import dataclass
 
 from slack_sdk.errors import SlackApiError
 
-from . import bluesky_messages, fxtwitter, twitter_messages, twitter_videos
+from . import fxtwitter, preview_messages, twitter_messages, twitter_videos
 from .services import MediaFailure, fetch_video
+from .thread_blocks import without_images
 from .uploads import UploadFailed, upload
 
-# Reserve two of Slack's 50 blocks for the post text and deletion hint.
-PHOTOS_PER_PAGE = 48
 HINT = "react with ❌ to delete this reply"
 
 
@@ -46,88 +45,51 @@ class Replies:
         self.state.save(context.channel, reply["ts"])
         return reply["ts"]
 
-    def threads_post(self, context, embed, trace):
-        trace.step("posting")
-        text = f"<{embed.url}>\n{HINT}"
-        first = None
-        for start in range(0, max(1, len(embed.images)), PHOTOS_PER_PAGE):
-            if start:
-                time.sleep(1)
-            photos = embed.images[start : start + PHOTOS_PER_PAGE]
-            blocks = []
-            if not start and embed.text:
-                blocks.append(
-                    {
-                        "type": "section",
-                        "text": {"type": "plain_text", "text": embed.text},
-                    }
-                )
-            blocks.extend(
-                {"type": "image", "image_url": url, "alt_text": f"Threads photo {i}"}
-                for i, url in enumerate(photos, start + 1)
-            )
-            if blocks:
-                blocks.append(
-                    {"type": "section", "text": {"type": "mrkdwn", "text": text}}
-                )
-            try:
-                reply = post(
-                    self.client, context.channel, text, context.thread, blocks=blocks
-                )
-            except SlackApiError as exc:
-                if not photos or exc.response["error"] != "invalid_blocks":
-                    raise
-                trace.metrics["images_failed"] += len(photos)
-                if start:
-                    continue
-                # Preserve the original text and link when Slack rejects a photo.
-                fallback = [b for b in blocks if b["type"] != "image"]
-                reply = post(
-                    self.client, context.channel, text, context.thread, blocks=fallback
-                )
-            self.state.save(context.channel, reply["ts"])
-            first = first or reply["ts"]
-        return first
-
     def media_notice(self, context, message):
         reply = post(self.client, context.channel, f"{message}\n{HINT}", context.thread)
         self.state.save(context.channel, reply["ts"])
 
-    def bluesky_thread(self, context, thread, trace):
-        def fallback(blocks):
-            trace.metrics["images_failed"] += sum(b["type"] == "image" for b in blocks)
-            return bluesky_messages.photo_links(blocks)
-
+    def preview_pages(self, context, source_ts, pages, trace, *, photo_links):
         trace.step("posting")
-        first = None
+        trace.metrics.update(unavailable=0, images_failed=0)
         clips = []
-        for page in bluesky_messages.messages(thread, HINT):
-            if first:
+        for i, page in enumerate(pages):
+            if i:
                 time.sleep(1)
+            if not self.state.lookup(context.channel, source_ts):
+                return None
             try:
-                reply = self._post_thread_page(
-                    context.channel,
-                    context.thread,
-                    page.text,
-                    page.blocks,
-                    fallback=fallback,
+                reply = self._post_page(
+                    context,
+                    page,
+                    None if i else source_ts,
+                    trace=trace,
+                    photo_links=photo_links,
                 )
             except Exception:
-                if not first:
+                if not i:
                     raise
                 # Keep the clips from pages that Slack already accepted.
                 trace.metrics["partial_thread"] = True
                 break
-            ts = reply["ts"]
-            self.state.save(context.channel, ts)
-            first = first or ts
+            ts = reply["ts"] if i else source_ts
+            if not self.state.save(
+                context.channel, ts, expanded_from=None if i else source_ts
+            ):
+                return None
             trace.metrics["unavailable"] += page.unavailable
-            clips.extend(Clip(ts, url, caption) for url, caption in page.videos)
-        return first, clips
+            clips.extend(Clip(ts, url, caption) for url, caption in page.clips.values())
+        return clips
 
-    def twitter_progress(self, context, post_id, ts=None):
-        message = "⏳ Unrolling the Twitter thread…"
-        blocks = twitter_messages.notice(message, HINT)
+    def progress(self, context, decision, ts=None):
+        message = {
+            "twitter": "⏳ Unrolling the Twitter thread…",
+            "bluesky": "⏳ Unrolling the Bluesky thread…",
+            "threads": "⏳ Loading the Threads post…",
+        }[decision.feature]
+        is_twitter = decision.feature == "twitter"
+        renderer = twitter_messages if is_twitter else preview_messages
+        blocks = renderer.notice(message, HINT)
         text = f"{message}\n{HINT}"
         if ts:
             self.client.chat_update(
@@ -138,8 +100,27 @@ class Replies:
                 self.client, context.channel, text, context.thread, blocks=blocks
             )
             ts = reply["ts"]
-            self.state.save(context.channel, ts, twitter=(context, post_id))
+            self.state.save(
+                context.channel,
+                ts,
+                twitter=(context, decision.target) if is_twitter else None,
+                preview=None if is_twitter else (context, decision),
+            )
         return ts
+
+    def preview_failure(self, context, ts, decision, reason):
+        if decision.feature == "twitter":
+            return self.twitter_failure(context, ts, decision.target, reason)
+        if not self.state.lookup(context.channel, ts):
+            return
+        label = "Open on Bluesky" if decision.feature == "bluesky" else "Open embed"
+        message = f"{reason} <{decision.target}|{label}>"
+        self.client.chat_update(
+            channel=context.channel,
+            ts=ts,
+            text=f"{message}\n{HINT}",
+            blocks=preview_messages.notice(message, HINT, retry=decision),
+        )
 
     def twitter_failure(self, context, ts, post_id, reason):
         if not self.state.lookup(context.channel, ts):
@@ -194,7 +175,7 @@ class Replies:
                     trace.step("stopped", "skipped", "source_deleted")
                     return
                 replace = source_ts if not first and queue_videos else None
-                reply = self._post_twitter_page(context, page, replace)
+                reply = self._post_page(context, page, replace)
                 showing_progress = False
                 ts = replace or reply["ts"]
                 videos = (
@@ -239,19 +220,25 @@ class Replies:
             )
             raise
         finally:
-            self.state.release_twitter(channel, source_ts)
+            self.state.release_expansion(channel, source_ts)
             for ts, clips in uploads:
                 queue_videos(channel, ts, clips)
 
-    def _post_twitter_page(self, context, page, replace):
+    def _post_page(self, context, page, replace, *, trace=None, photo_links=True):
         # Slack validates all remote images. If an avatar disappears, keep
         # the photos. If a photo fails too, offer its original URL.
         blocks = page.blocks
         for fallback in (None, False, True):
             if fallback is not None:
-                retry = list(twitter_messages.without_images(blocks, photos=fallback))
+                retry = list(
+                    without_images(blocks, photos=fallback, photo_links=photo_links)
+                )
                 if retry == blocks:
                     continue
+                if fallback and trace:
+                    trace.metrics["images_failed"] += sum(
+                        b["type"] == "image" for b in blocks
+                    )
                 blocks = retry
             try:
                 if replace:
@@ -455,19 +442,6 @@ class Replies:
             context, source_ts, message, retry=retry, notice_ts=notice_ts
         )
         trace.step("incomplete", "failed", "partial_media", reply_id=first)
-
-    def _post_thread_page(self, channel, thread, text, blocks, *, fallback=None):
-        try:
-            return post(self.client, channel, text, thread, blocks=blocks)
-        except SlackApiError as exc:
-            # A remote image can disappear before Slack validates it.
-            if exc.response["error"] != "invalid_blocks":
-                raise
-            without_images = [b for b in blocks if b["type"] != "image"]
-            if len(without_images) == len(blocks):
-                raise
-            retry = fallback(blocks) if fallback else without_images
-            return post(self.client, channel, text, thread, blocks=retry)
 
     @staticmethod
     def _share_ts(channel, thread, uploaded):

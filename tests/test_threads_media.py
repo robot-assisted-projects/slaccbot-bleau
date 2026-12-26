@@ -164,12 +164,12 @@ class ThreadsMediaTest(BotFixture):
         self.preview_http.request.assert_called_once_with(
             "GET", "/t/Ab_c-42/embed", headers=HEADERS
         )
-        reply = self.client.chat_postMessage.call_args.kwargs
-        self.assertEqual(reply["text"], f"<{EMBED}>\n{HINT}")
+        reply = self.client.chat_update.call_args.kwargs
+        self.assertIn(EMBED, reply["text"])
         blocks = reply["blocks"]
         self.assertEqual(
-            blocks[0]["text"],
-            {"type": "plain_text", "text": "@author\nHello world"},
+            blocks[2]["text"],
+            {"type": "plain_text", "text": "Hello world"},
         )
         self.assertEqual(
             [b["image_url"] for b in blocks if b["type"] == "image"],
@@ -178,8 +178,9 @@ class ThreadsMediaTest(BotFixture):
                 "https://scontent.xx.fbcdn.net/v/photo2.jpg",
             ],
         )
-        self.assertEqual(blocks[-1]["text"]["type"], "mrkdwn")
-        self.assertIn(EMBED, blocks[-1]["text"]["text"])
+        self.assertIn("@author", str(blocks[1]))
+        self.assertIn(EMBED, str(blocks[-1]))
+        self.assertIn("Video uploads separately", str(blocks))
         factory.assert_called_once_with("proxy", 8080, timeout=30)
         self.assertEqual(cdn.tunnel, ("scontent.cdninstagram.com", 443))
         self.assertEqual(cdn.request_args[0], "GET")
@@ -193,7 +194,7 @@ class ThreadsMediaTest(BotFixture):
             files=[{"id": "F1", "title": "Video"}],
             channel_id="C",
             thread_ts="root",
-            initial_comment=HINT,
+            initial_comment=f"Threads video · <{EMBED.removesuffix('/embed')}|Post by @author>\n{HINT}",
         )
         self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
         self.assertEqual(self.state.lookup(file="F1"), ("C", None, "F1"))
@@ -204,14 +205,18 @@ class ThreadsMediaTest(BotFixture):
     def test_media_only_post_and_quoted_media_ignored(self):
         self.preview_http.getresponse.return_value = html_response(MEDIA_ONLY)
         self.send(POST)
-        reply = self.client.chat_postMessage.call_args.kwargs
-        self.assertEqual(reply["text"], f"<{EMBED}>\n{HINT}")
+        reply = self.client.chat_update.call_args.kwargs
+        self.assertIn(EMBED, reply["text"])
         blocks = reply["blocks"]
-        self.assertEqual([b["type"] for b in blocks], ["image", "section"])
         self.assertEqual(
-            blocks[0]["image_url"], "https://scontent.cdninstagram.com/v/photo.jpg"
+            [b["type"] for b in blocks],
+            ["header", "context", "image", "context", "actions"],
         )
-        self.assertEqual(blocks[1]["text"]["type"], "mrkdwn")
+        self.assertEqual(
+            blocks[2]["image_url"], "https://scontent.cdninstagram.com/v/photo.jpg"
+        )
+        self.assertIn("@author", str(blocks[1]))
+        self.assertNotIn("quoted", str(blocks))
         self.client.files_getUploadURLExternal.assert_not_called()
 
     def test_blocked_media_hosts_are_not_used(self):
@@ -222,7 +227,7 @@ class ThreadsMediaTest(BotFixture):
         self.assertIn(
             "unavailable", self.client.chat_postMessage.call_args.kwargs["text"]
         )
-        reply = self.client.chat_postMessage.call_args_list[0].kwargs
+        reply = self.client.chat_update.call_args.kwargs
         images = [b["image_url"] for b in reply["blocks"] if b["type"] == "image"]
         self.assertEqual(images, ["https://scontent.cdninstagram.com/g.jpg"])
         self.client.files_getUploadURLExternal.assert_not_called()
@@ -230,9 +235,12 @@ class ThreadsMediaTest(BotFixture):
     def test_image_rejection_and_video_failure_keep_readable_reply(self):
         self.preview_http.getresponse.return_value = html_response(FALLBACK)
         self.client.chat_postMessage.side_effect = [
-            SlackApiError("bad image", {"error": "invalid_blocks"}),
             {"ts": "fallback"},
             {"ts": "notice"},
+        ]
+        self.client.chat_update.side_effect = [
+            SlackApiError("bad image", {"error": "invalid_blocks"}),
+            {"ts": "fallback"},
         ]
         cdn = FakeCDNConnection(FakeResponse(status=302))
         with (
@@ -240,14 +248,11 @@ class ThreadsMediaTest(BotFixture):
             local_worker(media.download),
         ):
             self.send(POST)
-        self.assertEqual(self.client.chat_postMessage.call_count, 3)
-        second, notice = [
-            c.kwargs for c in self.client.chat_postMessage.call_args_list[1:]
-        ]
-        self.assertEqual(
-            [b["text"]["type"] for b in second["blocks"]],
-            ["plain_text", "mrkdwn"],
-        )
+        self.assertEqual(self.client.chat_postMessage.call_count, 2)
+        self.assertEqual(self.client.chat_update.call_count, 2)
+        second = self.client.chat_update.call_args.kwargs
+        notice = self.client.chat_postMessage.call_args.kwargs
+        self.assertIn(EMBED, str(second))
         self.assertIn("Keep me", str(second))
         self.assertNotIn("photo.jpg", str(second))
         self.assertIn("photos", notice["text"])
@@ -293,7 +298,7 @@ class ThreadsMediaTest(BotFixture):
             self.assertEqual(
                 self.state.history.local("C")["recent"][0]["outcome"], "pending"
             )
-            self.assertNotIn("blocks", self.client.chat_postMessage.call_args.kwargs)
+            self.assertIn("11 videos upload", str(self.client.chat_update.call_args))
             self.preview_http.getresponse.return_value = html_response(MEDIA_ONLY)
             self.send("https://threads.com/t/second", event_id="second")
             self.assertEqual(self.client.chat_postMessage.call_count, 2)
@@ -319,9 +324,10 @@ class ThreadsMediaTest(BotFixture):
         with patch("bleau.replies.time.sleep"):
             self.send(POST)
         pages = [
-            c.kwargs["blocks"] for c in self.client.chat_postMessage.call_args_list
+            self.client.chat_update.call_args.kwargs["blocks"],
+            self.client.chat_postMessage.call_args.kwargs["blocks"],
         ]
-        self.assertEqual([len(page) for page in pages], [50, 6])
+        self.assertEqual([len(page) for page in pages], [50, 12])
         self.assertEqual(
             [b["image_url"] for page in pages for b in page if b["type"] == "image"],
             photos,
@@ -369,7 +375,8 @@ class ThreadsMediaTest(BotFixture):
         self.bot.media = Mock()
         self.bot.media.submit.return_value = False
         self.send(POST)
-        preview, notice = self.client.chat_postMessage.call_args_list
+        preview = self.client.chat_update.call_args
+        notice = self.client.chat_postMessage.call_args
         self.assertIn("Hello world", str(preview))
         self.assertIn("queue is full", notice.kwargs["text"])
         self.assertEqual(

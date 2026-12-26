@@ -31,15 +31,17 @@ def uri(key, did=DID):
     return f"at://{did}/app.bsky.feed.post/{key}"
 
 
-def node(key, parent=None, *, did=DID, text=None, embed=None, replies=None):
+def node(
+    key, parent=None, *, did=DID, parent_did=DID, text=None, embed=None, replies=None
+):
     record = {"text": f"Body {key}" if text is None else text}
     if parent:
-        record["reply"] = {"parent": {"uri": uri(parent)}}
+        record["reply"] = {"parent": {"uri": uri(parent, parent_did)}}
     return {
         "$type": "app.bsky.feed.defs#threadViewPost",
         "post": {
             "uri": uri(key, did),
-            "author": {"did": did, "handle": HANDLE},
+            "author": {"did": did, "handle": HANDLE if did == DID else "speaker.test"},
             "record": record,
             "embed": embed,
         },
@@ -113,6 +115,10 @@ class BlueskyTest(BotFixture):
         msg = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual((msg["channel"], msg["thread_ts"]), ("C", "root"))
         self.assertFalse(msg["unfurl_media"] or msg["unfurl_links"])
+        self.assertIn("Unrolling the Bluesky thread", msg["text"])
+        self.client.chat_update.assert_called_once()
+        msg = self.client.chat_update.call_args.kwargs
+        self.assertEqual((msg["channel"], msg["ts"]), ("C", "reply"))
         self.assertIn(f"@{HANDLE}", msg["text"])
         self.assertIn(HINT, msg["text"])
         self.assertNotIn("evil.test", msg["text"])
@@ -121,19 +127,22 @@ class BlueskyTest(BotFixture):
             [
                 b["text"]["text"]
                 for b in blocks
-                if b.get("text", {}).get("type") == "plain_text"
+                if b["type"] == "section" and b["text"]["type"] == "plain_text"
             ],
-            ["1/3  Body first", f"2/3  {text}", "3/3  Body last"],
+            ["Body first", text, "Body last"],
         )
         self.assertEqual(
-            blocks[4],
+            next(b for b in blocks if b["type"] == "image"),
             {
                 "type": "image",
                 "image_url": PHOTO + "@jpeg",
                 "alt_text": "Sunset over water",
             },
         )
-        self.assertIn(CANONICAL + "first", blocks[2]["text"]["text"])
+        self.assertIn(CANONICAL + "first", str(blocks[1]))
+        self.assertIn("2/3  ·  📌 Shared post", str(blocks))
+        self.assertIn("Replying to", str(blocks))
+        self.assertEqual(sum(b["type"] == "divider" for b in blocks), 2)
         self.assertEqual(worker.call_count, 2)
         download, probe = [c.args[0] for c in worker.call_args_list]
         self.assertEqual(download[-1], CANONICAL + "first")
@@ -168,6 +177,149 @@ class BlueskyTest(BotFixture):
             "<!channel>",
         ):
             self.assertNotIn(value, dump)
+
+    def test_cross_author_context_same_record_key_and_returning_author(self):
+        first = node(
+            "first", replies=[node("second", "first"), node("side", "first", did=OTHER)]
+        )
+        middle = node("same", "first", did=OTHER, text="Response", embed=VIDEO)
+        middle["parent"] = first
+        shared = node(
+            "same",
+            "same",
+            parent_did=OTHER,
+            text="Return",
+            replies=[node("last", "same"), node("side2", "same", did=OTHER)],
+        )
+        shared["parent"] = middle
+        avatar = f"https://cdn.bsky.app/img/avatar/plain/{OTHER}/bafkavatar"
+        middle["post"]["author"].update(displayName="Speaker <!channel>", avatar=avatar)
+        middle["post"]["record"]["createdAt"] = "2026-12-25T15:59:36.125-06:00"
+        first["post"]["author"]["avatar"] = avatar
+        shared["post"]["author"]["avatar"] = "https://evil.test/avatar.jpg"
+        shared["post"]["record"]["createdAt"] = "<!here>"
+        self.serve(shared)
+        with patch(
+            "bleau.replies.fetch_video", return_value=video_stream(b"other")
+        ) as fetch:
+            self.send(LINK + "same", thread_ts="thread")
+        self.connect.assert_called_once()
+        msg = self.client.chat_update.call_args.kwargs
+        blocks = msg["blocks"]
+        self.assertIn("Bluesky conversation · 5 posts · 2 participants", msg["text"])
+        self.assertEqual(
+            [b["text"]["text"] for b in blocks if b["type"] == "section"],
+            ["Body first", "Body second", "Response", "Return", "Body last"],
+        )
+        self.assertEqual(str(blocks).count("Shared post"), 1)
+        self.assertIn("4/5  ·  📌 Shared post", str(blocks))
+        self.assertIn("Post 1", str(blocks))
+        self.assertIn(
+            "Replying to <" + CANONICAL.replace(DID, OTHER) + "same|@speaker.test>",
+            str(blocks),
+        )
+        self.assertEqual(str(blocks).count(avatar), 1)
+        self.assertIn("<!date^1798235976^", str(blocks))
+        self.assertNotIn("<!here>", str(blocks))
+        self.assertNotIn("evil.test", str(blocks))
+        self.assertNotIn("<!channel>", msg["text"])
+        self.assertIn(
+            {"type": "plain_text", "text": "Speaker <!channel>"},
+            next(b["elements"] for b in blocks if avatar in str(b)),
+        )
+        for b in Block.parse_all(blocks):
+            b.validate_json()
+        fetch.assert_called_once_with(CANONICAL.replace(DID, OTHER) + "same")
+        self.assertIn(
+            "Post 3/5 by @speaker.test",
+            self.client.files_completeUploadExternal.call_args.kwargs[
+                "initial_comment"
+            ],
+        )
+
+    def test_only_one_small_context_read_at_nearest_author_change(self):
+        first = node("first")
+        first["post"]["replyCount"] = 7
+        middle = node("second", "first", did=OTHER)
+        middle["post"]["replyCount"] = 3
+        middle["parent"] = first
+        shared = node("third", "second", parent_did=OTHER)
+        shared["parent"] = middle
+        extra = node(
+            "second",
+            "first",
+            did=OTHER,
+            replies=[
+                node("continued", "second", did=OTHER, parent_did=OTHER),
+                node("unrelated", "second", did=OTHER),
+                node("side", "second", parent_did=OTHER),
+            ],
+        )
+        self.response.read.side_effect = [
+            json.dumps({"thread": n}).encode() for n in (shared, extra)
+        ]
+        self.send(LINK + "third")
+        self.assertEqual(self.http.request.call_count, 2)
+        self.assertEqual(
+            parse_qs(urlsplit(self.http.request.call_args.args[1]).query),
+            {
+                "uri": [uri("second", OTHER)],
+                "parentHeight": ["0"],
+                "depth": [str(bluesky.CONTEXT_DEPTH)],
+            },
+        )
+        self.assertLess(self.response.read.call_args.args[0], bluesky.MAX_BYTES)
+        msg = self.client.chat_update.call_args.kwargs
+        self.assertEqual(
+            [b["text"]["text"] for b in msg["blocks"] if b["type"] == "section"],
+            ["Body first", "Body second", "Body continued", "Body third"],
+        )
+
+    def test_optional_context_failure_or_wrong_post_keeps_original_path(self):
+        parent = node("original", did=OTHER)
+        parent["post"]["replyCount"] = 2
+        shared = node("reply", "original", parent_did=OTHER)
+        shared["parent"] = parent
+        extra = node(
+            "wrong",
+            did=OTHER,
+            replies=[node("foreign", "original", did=OTHER, parent_did=OTHER)],
+        )
+        for failure in [
+            json.dumps({"thread": extra}).encode(),
+            TimeoutError(),
+            b"invalid",
+        ]:
+            self.response.read.side_effect = [
+                json.dumps({"thread": shared}).encode(),
+                failure,
+            ]
+            thread = bluesky.read(LINK + "reply")
+            self.assertEqual([p.key for p in thread.posts], ["original", "reply"])
+        self.response.read.side_effect = None
+        parent["post"]["replyCount"] = 1
+        self.serve(shared)
+        self.http.request.reset_mock()
+        self.assertEqual(len(bluesky.read(LINK + "reply").posts), 2)
+        self.http.request.assert_called_once()
+
+    def test_hidden_ancestors_and_cycles_stop_without_following_record_urls(self):
+        parent = node("parent", "shared", did=OTHER)
+        shared = node("shared", "parent", parent_did=OTHER)
+        parent["parent"] = shared.copy()
+        shared["parent"] = parent
+        self.serve(shared)
+        self.assertEqual(
+            [p.key for p in bluesky.read(LINK + "shared").posts], ["parent", "shared"]
+        )
+        parent["post"]["labels"] = [{"val": "!hide"}]
+        parent["post"]["replyCount"] = 32
+        self.serve(shared)
+        self.send(LINK + "shared")
+        self.assertEqual(self.http.request.call_count, 2)
+        msg = self.client.chat_update.call_args.kwargs
+        self.assertNotIn("Body parent", str(msg))
+        self.assertIn("earlier posts were unavailable", msg["text"])
 
     def test_only_post_urls_and_respect_exclusions_before_lookup(self):
         self.send(
@@ -208,8 +360,11 @@ class BlueskyTest(BotFixture):
         self.send(
             CANONICAL.replace("did:plc:", "did%3Aplc%3A") + "one", channel_type="group"
         )
-        msg, notice = [c.kwargs for c in self.client.chat_postMessage.call_args_list]
-        self.assertEqual(msg["thread_ts"], "parent")
+        progress, notice = [
+            c.kwargs for c in self.client.chat_postMessage.call_args_list
+        ]
+        self.assertEqual(progress["thread_ts"], "parent")
+        msg = self.client.chat_update.call_args.kwargs
         images = [b for b in msg["blocks"] if b["type"] == "image"]
         self.assertEqual(len(images), 2)
         self.assertEqual(len(images[0]["alt_text"]), 1000)
@@ -242,14 +397,18 @@ class BlueskyTest(BotFixture):
         thread["parent"] = node("mismatched")
         self.serve(thread)
         self.send(LINK + "one")
-        msg = str(self.client.chat_postMessage.call_args)
-        self.assertIn("1/2  Body one", msg)
-        self.assertIn("2/2  Body two", msg)
+        msg = str(self.client.chat_update.call_args)
+        self.assertIn("Body one", msg)
+        self.assertIn("Body two", msg)
         self.assertIn("branches", msg)
         for value in ("unrelated", "mismatched", "three", "branch1", "branch2"):
             self.assertNotIn(value, msg)
 
     def test_unavailable_private_malformed_wrong_author_or_oversized(self):
+        self.client.chat_postMessage.side_effect = [
+            {"ts": "reply"},
+            *({"ts": str(i)} for i in range(10)),
+        ]
         hidden = node("one")
         hidden["post"]["author"]["labels"] = [{"val": "!no-unauthenticated"}]
         for i, item in enumerate(
@@ -274,9 +433,10 @@ class BlueskyTest(BotFixture):
         self.http.getresponse.side_effect = TimeoutError("secret")
         self.send(LINK + "one", "timeout")
         self.assertEqual(self.client.chat_postMessage.call_count, 11)
-        for c in self.client.chat_postMessage.call_args_list:
+        self.assertEqual(self.client.chat_update.call_count, 11)
+        for c in self.client.chat_update.call_args_list:
             self.assertIn("Open on Bluesky", c.kwargs["text"])
-            self.assertNotIn("blocks", c.kwargs)
+            self.assertIn("Retry thread", str(c.kwargs["blocks"]))
         self.assertEqual(
             self.state.history.local("C")["recent"][0]["reason"], "thread_unavailable"
         )
@@ -306,8 +466,8 @@ class BlueskyTest(BotFixture):
         with patch("bleau.replies.fetch_video") as fetch:
             self.send(LINK + "one")
         fetch.assert_not_called()
-        self.assertNotIn("quote", str(self.client.chat_postMessage.call_args))
-        self.assertNotIn("youtu.be", str(self.client.chat_postMessage.call_args))
+        self.assertNotIn("quote", str(self.client.chat_update.call_args))
+        self.assertNotIn("youtu.be", str(self.client.chat_update.call_args))
 
     def test_image_rejected_duplicate_clip_failed_video_and_later_success(self):
         final = node(
@@ -326,11 +486,11 @@ class BlueskyTest(BotFixture):
             replies=[node("three", "two", embed=VIDEO, replies=[final])],
         )
         self.serve(node("one", embed=IMAGE, replies=[second]))
-        self.client.chat_postMessage.side_effect = [
+        self.client.chat_update.side_effect = [
             SlackApiError("bad", {"error": "invalid_blocks"}),
             {"ts": "reply"},
-            {"ts": "notice"},
         ]
+        self.client.chat_postMessage.side_effect = [{"ts": "reply"}, {"ts": "notice"}]
         with patch(
             "bleau.replies.fetch_video",
             side_effect=[MediaFailure("too_large"), video_stream(b"last")],
@@ -341,7 +501,8 @@ class BlueskyTest(BotFixture):
             [CANONICAL + "two", CANONICAL + "four"],
         )
         self.connection.send.assert_called_once_with(b"last")
-        _, fallback, notice = self.client.chat_postMessage.call_args_list
+        _, fallback = self.client.chat_update.call_args_list
+        notice = self.client.chat_postMessage.call_args
         self.assertIn("Body one", str(fallback))
         self.assertIn(PHOTO + "@jpeg|Open photo", str(fallback))
         self.assertFalse(any(b["type"] == "image" for b in fallback.kwargs["blocks"]))
@@ -422,10 +583,14 @@ class BlueskyTest(BotFixture):
         with patch("bleau.replies.fetch_video") as fetch:
             self.send(LINK + "50")
         fetch.assert_not_called()
-        pages = self.client.chat_postMessage.call_args_list
+        pages = [
+            self.client.chat_update.call_args,
+            *self.client.chat_postMessage.call_args_list[1:],
+        ]
         self.assertEqual(len(pages), 4)
-        self.assertIn("50/50  Body 50", str(pages[-1]))
-        self.assertIn("Only part", pages[-1].kwargs["text"])
+        self.assertIn("50/50  ·  📌 Shared post", str(pages[-1]))
+        self.assertIn("Body 50", str(pages[-1]))
+        self.assertIn("too long", pages[-1].kwargs["text"])
         self.assertEqual(self.sleep.call_count, 3)
         for i, page in enumerate(pages):
             self.assertTrue(self.state.lookup("C", str(i)))

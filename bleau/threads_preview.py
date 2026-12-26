@@ -1,6 +1,6 @@
 """Read a public Threads embed without cookies, credentials or external redirects."""
 
-from contextlib import closing
+import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from http.client import HTTPException, HTTPSConnection
@@ -8,6 +8,7 @@ from urllib.parse import urljoin, urlsplit
 
 from .links import parse
 from .listeners.threads import HOST, SHARE, embed
+from .preview_http import PublicReads
 from .threads_media import media_url
 
 HEADERS = {"User-Agent": "Slaccbot-Bleau/1.0", "Accept": "text/html"}
@@ -37,6 +38,15 @@ class Embed:
     images: tuple[str, ...] = ()
     videos: tuple[str, ...] = ()
     unavailable: int = 0
+    handle: str | None = None
+    avatar: str | None = None
+    date_label: str | None = None
+    created: str | None = None
+    alt: tuple[str, ...] = ()
+
+    @property
+    def permalink(self):
+        return self.url.removesuffix("/embed")
 
 
 class PostText(HTMLParser):
@@ -46,6 +56,10 @@ class PostText(HTMLParser):
         super().__init__()
         self.author = ""
         self.body = ""
+        self.avatar = None
+        self.avatar_depth = 0
+        self.date_label = ""
+        self.created = None
         self.field = None
         self.field_depth = 0
         self.field_tag = None
@@ -106,11 +120,21 @@ class PostText(HTMLParser):
             return
         attributes = dict(attrs)
         classes = (attributes.get("class") or "").split()
-        if self.seen_author and any("quot" in token.lower() for token in classes):
+        if any("quot" in token.lower() for token in classes):
             self.stopped = True
             return
+        if not self.seen_author and not self.seen_body and not self.media_depth:
+            if "AvatarContainer" in classes and not self_closing and tag not in VOID:
+                self.avatar_depth = len(self.stack) + 1
+            if tag == "img" and (self.avatar_depth or "AvatarImage" in classes):
+                self.avatar = self.avatar or media_url(attributes.get("src"))
         if self.field is None:
-            if "AuthorIdentity" in classes:
+            if self.seen_author and (tag == "time" or "Timestamp" in classes):
+                self.created = attributes.get("datetime")
+                self.field = "date"
+                self.field_depth = len(self.stack)
+                self.field_tag = tag
+            elif "AuthorIdentity" in classes:
                 if self.seen_author:
                     self.stopped = True
                     return
@@ -154,7 +178,9 @@ class PostText(HTMLParser):
                 if not url:
                     self.unavailable += 1
                 else:
-                    self.images[url] = None
+                    self.images.setdefault(
+                        url, (attributes.get("alt") or "").strip()[:1000]
+                    )
         if self_closing or tag in VOID:
             if video_started:
                 self._end_video()
@@ -186,6 +212,8 @@ class PostText(HTMLParser):
                 self.media_depth -= 1
             if name == tag:
                 break
+        if len(self.stack) < self.avatar_depth:
+            self.avatar_depth = 0
         if self.field is not None and len(self.stack) <= self.field_depth:
             self._finish_field()
 
@@ -196,55 +224,67 @@ class PostText(HTMLParser):
             self.author += data
         elif self.field == "body":
             self.body += data
+        elif self.field == "date":
+            self.date_label += data
 
     def preview(self):
         body = self.body.strip()
         if not body or not self.body_complete:
             return None
-        author = self.author.strip()
-        text = f"@{author}\n{body}" if author else body
-        return text if len(text) <= 3000 else text[:2999] + "…"
+        return body if len(body) <= 3000 else body[:2999] + "…"
+
+    def result(self, url):
+        handle = self.author.strip().removeprefix("@")
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.]{0,63}", handle):
+            handle = None
+        return Embed(
+            url=url,
+            text=self.preview(),
+            images=tuple(self.images),
+            videos=tuple(self.videos),
+            unavailable=self.unavailable,
+            handle=handle,
+            avatar=self.avatar if handle else None,
+            date_label=" ".join(self.date_label.split())[:100],
+            created=self.created,
+            alt=tuple(self.images.values()),
+        )
 
 
-def resolve_share(url):
+def is_share(url):
+    return SHARE.fullmatch(urlsplit(url).path)
+
+
+def resolve_share(url, requests):
     # Inspect a single redirect. Only a recognized post can produce an embed.
-    with closing(HTTPSConnection(HOST, timeout=5)) as client:
-        client.request("HEAD", urlsplit(url).path, headers=HEADERS)
-        with client.getresponse() as response:
-            if response.status not in (301, 302, 303, 307, 308):
-                return None
-            dest = parse(urljoin(url, response.getheader("Location") or ""))
+    try:
+        status, location = requests.request(
+            HTTPSConnection, HOST, 5, "HEAD", urlsplit(url).path, HEADERS
+        )
+        if status in (301, 302, 303, 307, 308):
+            dest = parse(urljoin(url, location or ""))
             if dest and dest.scheme == "https":
                 return embed(dest)
+    except (OSError, HTTPException, ValueError):
+        return None
 
 
-def read_post(url):
+def read_post(url, *, requests=None):
     """Return the embed link and original-post media when available."""
-    if SHARE.fullmatch(urlsplit(url).path):
-        try:
-            url = resolve_share(url)
-        except (OSError, HTTPException, ValueError):
-            return None
+    requests = requests or PublicReads()
+    if is_share(url):
+        url = resolve_share(url, requests)
         if not url:
             return None
     try:
-        with closing(HTTPSConnection(HOST, timeout=5)) as client:
-            client.request("GET", urlsplit(url).path, headers=HEADERS)
-            with client.getresponse() as response:
-                if response.status != 200:
-                    return Embed(url)
-                html = response.read(MAX_HTML + 1)
-        if len(html) <= MAX_HTML:
+        _, html = requests.request(
+            HTTPSConnection, HOST, 5, "GET", urlsplit(url).path, HEADERS, MAX_HTML
+        )
+        if html:
             post = PostText()
             post.feed(html.decode("utf-8"))
             post.close()
-            return Embed(
-                url,
-                post.preview(),
-                tuple(post.images),
-                tuple(post.videos),
-                post.unavailable,
-            )
+            return post.result(url)
     except (OSError, HTTPException, ValueError):
         pass
     return Embed(url)
@@ -255,4 +295,7 @@ def read(url):
     embed_post = read_post(url)
     if not embed_post:
         return None, None
-    return embed_post.url, embed_post.text
+    text = embed_post.text
+    if text and embed_post.handle:
+        text = f"@{embed_post.handle}\n{text}"[:3000]
+    return embed_post.url, text

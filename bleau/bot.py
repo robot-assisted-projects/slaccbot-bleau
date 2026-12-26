@@ -2,15 +2,19 @@
 
 import logging
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 
-from . import activity, bluesky, threads_preview, twitter_messages
+from slack_sdk.errors import SlackApiError
+
+from . import activity, bluesky, preview_messages, threads_preview, twitter_messages
 from .changes import ApprovalRequired, draft_failure
 from .channels import Channels
 from .diagnostics import Context
-from .listeners import decisions, twitter
-from .replies import Clip, Replies, post
+from .listeners import Decision, decisions, twitter
+from .preview_http import PublicReads, RateLimited
+from .replies import HINT, Replies, post
 from .services import MediaFailure
 from .troubleshoot import Troubleshooter
 from .uploads import UploadFailed
@@ -90,7 +94,9 @@ class Bot:
         self.replies = Replies(client, state, bot_id)
         self.quick = Queue(3, 100)
         self.previews = Queue(2, 10)
+        self.reads = {"bluesky": PublicReads(), "threads": PublicReads()}
         self.media = Queue(1, 10)
+        self.media_until = {}  # Used only by the single media worker.
         self.proposals = Queue(1, 4)
 
     def subscribe(self):
@@ -165,7 +171,10 @@ class Bot:
                 )
                 continue
             queue = self.media if decision.upload else self.quick
-            if decision.feature in ("threads", "bluesky"):
+            if decision.feature == "threads" and threads_preview.is_share(
+                decision.target
+            ):
+                # Resolve short links before displaying or recording a post URL.
                 queue = self.previews
             trace.step("queued")
             if not queue.submit(self.deliver, context, decision, trace):
@@ -203,14 +212,35 @@ class Bot:
         ):
             return
         action = actions[0].get("action_id")
-        if action in (twitter_messages.OPEN, twitter_messages.OPEN_XNOTME):
+        if action in (
+            twitter_messages.OPEN,
+            twitter_messages.OPEN_XNOTME,
+            preview_messages.OPEN,
+        ):
             return  # Slack opens the URL. Socket Mode has already acknowledged it.
         if self.state.lookup(channel, ts) != (channel, ts, None):
             return
         if not self.state.first("action:" + envelope_id):
             return
-        if action == twitter_messages.DELETE:
+        if action in (twitter_messages.DELETE, preview_messages.DELETE):
             self.quick.submit(self.replies.delete_message, channel, ts)
+        elif action == preview_messages.RETRY:
+            source = self.state.claim_preview(channel, ts, actions[0].get("value"))
+            if source:
+                context, decision = source
+                config = self.settings[decision.feature]
+                if channel in config["channels"] or user in config["users"]:
+                    self.state.release_expansion(channel, ts)
+                    return
+                trace = self.state.history.start(
+                    context, decision.feature, decision.site
+                )
+                trace.step("queued")
+                if not self.quick.submit(
+                    self.start_preview, context, decision, trace, ts
+                ):
+                    self.state.release_expansion(channel, ts)
+                    trace.step("rejected", "failed", "queue_full")
         elif self.twitter_allowed(channel, user):
             if action == twitter_messages.RETRY_THREAD:
                 self.request_twitter_thread(channel, ts, retry=True)
@@ -251,7 +281,11 @@ class Bot:
             trace.step("queued")
             if retry:
                 accepted = self.quick.submit(
-                    self.start_twitter, context, post_id, trace, ts
+                    self.start_preview,
+                    context,
+                    Decision("twitter", "x.com", post_id),
+                    trace,
+                    ts,
                 )
             else:
                 # Older 🧵 reactions leave the original link reply intact.
@@ -259,10 +293,10 @@ class Bot:
                     self.replies.twitter_thread, context, ts, post_id, trace
                 )
             if not accepted:
-                self.state.release_twitter(channel, ts)
+                self.state.release_expansion(channel, ts)
                 trace.step("rejected", "failed", "queue_full")
 
-    def start_twitter(self, context, post_id, trace, ts=None):
+    def start_preview(self, context, decision, trace, ts=None):
         """Show progress in the quick pool before waiting for a preview worker."""
         channel = context.channel
         handed_off = False
@@ -271,35 +305,55 @@ class Bot:
             if ts and not self.state.lookup(channel, ts):
                 trace.step("stopped", "skipped", "source_deleted")
                 return
-            loading_ts = self.replies.twitter_progress(context, post_id, ts)
-            if not ts and not self.state.claim_twitter(channel, loading_ts):
-                trace.step("stopped", "skipped", "source_deleted")
-                return
+            loading_ts = self.replies.progress(context, decision, ts)
+            is_twitter = decision.feature == "twitter"
+            if not ts:
+                claimed = (
+                    self.state.claim_twitter(channel, loading_ts)
+                    if is_twitter
+                    else self.state.claim_preview(channel, loading_ts, decision.target)
+                )
+                if not claimed:
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
             ts = loading_ts
             trace.step("preview_queued")
-            handed_off = self.previews.submit(
-                self.replies.twitter_thread,
-                context,
-                ts,
-                post_id,
-                trace,
-                self.queue_twitter_tv,
-            )
-            if not handed_off:
-                trace.step("rejected", "failed", "queue_full")
-                self.replies.twitter_failure(
+            if is_twitter:
+                handed_off = self.previews.submit(
+                    self.replies.twitter_thread,
                     context,
                     ts,
-                    post_id,
+                    decision.target,
+                    trace,
+                    self.queue_twitter_tv,
+                )
+            else:
+                handed_off = self.previews.submit(
+                    self._preview, context, ts, decision, trace
+                )
+            if not handed_off:
+                trace.step("rejected", "failed", "queue_full")
+                self.replies.preview_failure(
+                    context,
+                    ts,
+                    decision,
                     "The preview queue is full. Please try again later.",
                 )
-        except Exception:
+        except Exception as exc:
+            if (
+                ts
+                and isinstance(exc, SlackApiError)
+                and exc.response["error"] == "message_not_found"
+            ):
+                self.state.forget(channel, ts, None)
+                trace.step("stopped", "skipped", "source_deleted")
+                return
             if trace.stage in ("unrolling", "preview_queued"):
                 trace.step("stopped", "failed", "reply_failed")
             raise
         finally:
             if ts and not handed_off:
-                self.state.release_twitter(channel, ts)
+                self.state.release_expansion(channel, ts)
 
     def queue_twitter_tv(self, channel, ts, clips=None, *, notice_ts=None):
         if source := self.state.claim_twitter_tv(channel, ts):
@@ -329,13 +383,27 @@ class Bot:
         if decision.feature == "twitter" and (
             post_id := twitter.post_id(decision.target)
         ):
-            return self.start_twitter(context, post_id, trace)
+            return self.start_preview(
+                context, Decision("twitter", decision.site, post_id), trace
+            )
+        if decision.feature in self.reads:
+            if decision.feature == "threads" and threads_preview.is_share(
+                decision.target
+            ):
+                trace.step("resolving_share")
+                try:
+                    url = threads_preview.resolve_share(
+                        decision.target, self.reads["threads"]
+                    )
+                except RateLimited:
+                    trace.step("stopped", "failed", "rate_limited")
+                    return
+                if not url:
+                    trace.step("stopped", "failed", "threads_share_unresolved")
+                    return
+                decision = Decision("threads", decision.site, url)
+            return self.start_preview(context, decision, trace)
         try:
-            if decision.feature == "bluesky":
-                return self._bluesky(context, decision, trace)
-            if decision.feature == "threads":
-                self._threads(context, decision, trace)
-                return
             reply_id = self.replies.link(context, decision.target, trace)
         except Exception:
             reason = "reply_failed" if trace.stage == "posting" else "listener_failed"
@@ -343,37 +411,89 @@ class Bot:
             raise
         trace.step("posted", "success", reply_id=reply_id)
 
-    def _bluesky(self, context, decision, trace):
-        trace.step("fetching_thread")
-        thread = bluesky.read(decision.target)
-        if not thread:
-            trace.step("posting")
-            self.replies.media_notice(
-                context,
-                f"I couldn’t read this public thread. <{decision.target}|Open on Bluesky>",
-            )
-            trace.step("stopped", "failed", "thread_unavailable")
-            return
-        trace.metrics.update(unavailable=0, images_failed=0)
-        reply_id, clips = self.replies.bluesky_thread(context, thread, trace)
-        self._queue_videos(context, decision, clips, reply_id, trace)
-
-    def _threads(self, context, decision, trace):
+    def _read_preview(self, decision, trace, active):
+        requests = self.reads[decision.feature]
+        if decision.feature == "bluesky":
+            trace.step("fetching_thread")
+            thread = bluesky.read(decision.target, requests=requests, active=active)
+            if thread:
+                return preview_messages.bluesky(thread, HINT)
+            return None
         trace.step("reading_embed")
-        embed = threads_preview.read_post(decision.target)
-        if not embed:
-            trace.step("stopped", "failed", "threads_share_unresolved")
-            return
+        embed = threads_preview.read_post(decision.target, requests=requests)
         if embed.text:
             trace.step("preview_ready")
         elif embed.images or embed.videos:
             trace.step("media_only")
         else:
             trace.step("link_only")
-        trace.metrics.update(unavailable=embed.unavailable, images_failed=0)
-        reply_id = self.replies.threads_post(context, embed, trace)
-        clips = [Clip(reply_id, url) for url in embed.videos]
-        self._queue_videos(context, decision, clips, reply_id, trace)
+            return None
+        return preview_messages.threads(embed, HINT)
+
+    def _preview(self, context, ts, decision, trace):
+        channel = context.channel
+
+        def active():
+            return self.state.lookup(channel, ts) is not None
+
+        try:
+            if not active():
+                trace.step("stopped", "skipped", "source_deleted")
+                return
+            try:
+                pages = self._read_preview(decision, trace, active)
+                if pages is not None:
+                    clips = self.replies.preview_pages(
+                        context,
+                        ts,
+                        pages,
+                        trace,
+                        photo_links=decision.feature == "bluesky",
+                    )
+            except RateLimited:
+                reason, message = (
+                    "rate_limited",
+                    "The site is limiting previews. Please retry later.",
+                )
+            except SlackApiError as exc:
+                if exc.response["error"] == "message_not_found":
+                    self.state.forget(channel, ts, None)
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
+                reason, message = "reply_failed", "Slack couldn’t display this preview."
+            except Exception:
+                reason = (
+                    "reply_failed" if trace.stage == "posting" else "listener_failed"
+                )
+                message = "I couldn’t finish this preview."
+            else:
+                if pages is not None:
+                    if clips is None:
+                        trace.step("stopped", "skipped", "source_deleted")
+                    else:
+                        self._queue_videos(context, decision, clips, ts, trace)
+                    return
+                if decision.feature == "bluesky":
+                    reason, message = (
+                        "thread_unavailable",
+                        "I couldn’t read this public Bluesky thread.",
+                    )
+                else:
+                    reason, message = (
+                        "embed_unavailable",
+                        "I couldn’t preview this public Threads post.",
+                    )
+            if not active():
+                trace.step("stopped", "skipped", "source_deleted")
+                return
+            trace.step("stopped", "failed", reason)
+            try:
+                self.replies.preview_failure(context, ts, decision, message)
+            except Exception:
+                trace.step("notice_failed", "failed", reason)
+                raise
+        finally:
+            self.state.release_expansion(channel, ts)
 
     def _queue_videos(self, context, decision, clips, reply_id, trace):
         trace.metrics.update(videos_requested=len(clips), videos_uploaded=0)
@@ -397,17 +517,26 @@ class Bot:
                 trace.metrics.setdefault("videos_cancelled", 0)
                 trace.metrics["videos_cancelled"] += 1
                 continue
+            # The Bluesky extractor makes its own AppView request per video.
+            if self.media_until.get(feature, 0) > time.monotonic() or (
+                feature == "bluesky" and self.reads[feature].limited()
+            ):
+                trace.metrics["media_limited"] = True
+                break
             child = self.state.history.start(context, f"{feature}_video", decision.site)
             child.metrics["video_index"] = index
             if self._video(
                 context,
                 clip.url,
                 child,
-                threads=feature == "threads",
+                preview=feature,
                 caption=clip.caption,
             ):
                 trace.metrics["videos_uploaded"] += 1
                 trace.progress()
+            elif self.media_until.get(feature, 0) > time.monotonic():
+                trace.metrics["media_limited"] = True
+                break
         self._finish_preview(context, feature, reply_id, trace)
 
     def _finish_preview(self, context, feature, reply_id, trace, *, queue_full=False):
@@ -420,7 +549,11 @@ class Bot:
         name = "Bluesky" if feature == "bluesky" else "Threads"
         notices = []
         if counts.get("partial_thread"):
-            notices.append("I couldn’t post the rest of this Bluesky thread.")
+            notices.append(
+                "I couldn’t post the rest of this Bluesky thread."
+                if feature == "bluesky"
+                else "I couldn’t post the rest of this Threads gallery."
+            )
         if counts["unavailable"]:
             notices.append(f"Some media was unavailable in the public {name} post.")
         if counts["images_failed"]:
@@ -428,6 +561,10 @@ class Bot:
         if queue_full:
             notices.append(
                 f"The video queue is full, so I couldn't upload the {name} videos."
+            )
+        elif counts.get("media_limited"):
+            notices.append(
+                f"{name} is rate limiting downloads, so I stopped requesting videos."
             )
         elif missing:
             videos = (
@@ -448,20 +585,22 @@ class Bot:
         except Exception:
             trace.step("notice_failed", "failed", reason, reply_id=reply_id)
 
-    def _video(self, context, url, trace, *, threads=False, caption=""):
+    def _video(self, context, url, trace, *, preview=None, caption=""):
         try:
             reply_id = self.replies.video(
                 context.channel,
                 context.thread,
                 url,
                 trace,
-                threads=threads,
+                threads=preview == "threads",
                 caption=caption,
             )
         except UploadFailed as exc:
             trace.metrics["failed_stage"] = trace.stage
             trace.step("stopped", "failed", str(exc))
         except MediaFailure as exc:
+            if preview and exc.reason == "rate_limited":
+                self.media_until[preview] = time.monotonic() + 60
             outcome = (
                 "skipped"
                 if exc.reason in {"no_output", "no_video", "too_large"}

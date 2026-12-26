@@ -1,17 +1,22 @@
-"""Read a bounded public Bluesky thread and keep the author's connected posts."""
+"""Read a bounded public Bluesky thread and its connected author threads."""
 
 import json
 import re
-from contextlib import closing
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import unquote, urlencode, urlsplit
 
 from .links import BSKY_DID, BSKY_HANDLE, BSKY_KEY, bluesky_post
+from .preview_http import PublicReads, RateLimited
 
 HEADERS = {"User-Agent": "Slaccbot-Bleau/1.0", "Accept": "application/json"}
 MAX_BYTES = 4 * 1024 * 1024
 DEPTH = 80
+CONTEXT_DEPTH = 12
+AVATAR = re.compile(
+    r"https://cdn\.bsky\.app/img/avatar(?:_thumbnail)?/plain/"
+    r"([a-zA-Z0-9%:.-]{1,512})/[a-zA-Z0-9]{1,128}(?:@(?:jpe?g|png|webp))?"
+)
 PHOTO = re.compile(
     r"https://cdn\.bsky\.app/img/feed_(?:fullsize|thumbnail)/plain/"
     r"([a-zA-Z0-9%:.-]{1,512})/[a-zA-Z0-9]{1,128}(?:@(?:jpe?g|png|webp))?"
@@ -28,6 +33,9 @@ class Post:
     images: tuple[tuple[str, str], ...]
     video: str | None
     unavailable: int
+    name: str | None = None
+    avatar: str | None = None
+    created: str | None = None
 
     @property
     def uri(self):
@@ -127,71 +135,127 @@ def _post(node):
     if not uri.startswith(prefix) or not BSKY_KEY.fullmatch(key):
         return None
     parent = _obj(_obj(record.get("reply")).get("parent")).get("uri")
-    return Post(did, handle, key, parent, text.strip(), *_media(view, did))
+    avatar = author.get("avatar")
+    if not (
+        isinstance(avatar, str)
+        and (match := AVATAR.fullmatch(avatar))
+        and unquote(match[1]) == did
+    ):
+        avatar = None
+    return Post(
+        did,
+        handle,
+        key,
+        parent if isinstance(parent, str) else None,
+        text.strip(),
+        *_media(view, did),
+        author.get("displayName"),
+        avatar,
+        record.get("createdAt"),
+    )
 
 
-def _chain(node, actor, key):
-    anchor = _post(node)
-    if not anchor or anchor.key != key or actor not in (anchor.did, anchor.handle):
+def _fetch(requests, uri, depth, height, limit):
+    query = urlencode({"uri": uri, "depth": depth, "parentHeight": height})
+    try:
+        _, data = requests.request(
+            HTTPSConnection,
+            "public.api.bsky.app",
+            8,
+            "GET",
+            f"/xrpc/app.bsky.feed.getPostThread?{query}",
+            HEADERS,
+            limit,
+        )
+        if data:
+            return _obj(json.loads(data)).get("thread")
+    except (OSError, HTTPException, ValueError, RecursionError):
         return None
-    posts = [anchor]
-    seen = {anchor.key}
-    cursor = node
-    while len(posts) <= DEPTH and (parent := _post(cursor.get("parent"))):
-        if (
-            parent.did != anchor.did
-            or parent.key in seen
-            or parent.uri != posts[-1].parent
-        ):
-            break
-        posts.append(parent)
-        seen.add(parent.key)
-        cursor = cursor["parent"]
-    posts.reverse()
-    index = len(posts) - 1
-    cursor = node
-    for _ in range(DEPTH):
+
+
+def _append_self_replies(posts, cursor, seen, depth):
+    """Append only unambiguous self-replies, never a side conversation."""
+    for _ in range(depth):
         children = {}
         for reply in _list(cursor.get("replies")):
             child = _post(reply)
             if (
                 child
-                and child.did == anchor.did
-                and child.key not in seen
+                and child.did == posts[-1].did
+                and child.uri not in seen
                 and child.parent == posts[-1].uri
             ):
-                children[child.key] = child, reply
+                children[child.uri] = child, reply
         if len(children) != 1:
-            return Thread(posts, index, len(children) > 1)
+            return len(children) > 1
         child, cursor = next(iter(children.values()))
         posts.append(child)
-        seen.add(child.key)
-    return Thread(posts, index, False)
+        seen.add(child.uri)
+    return False
 
 
-def read(target):
-    """One unauthenticated AppView request. No redirects or Slack URL parameters."""
+def _chain(node, actor, key, requests, active):
+    anchor = _post(node)
+    if not anchor or anchor.key != key or actor not in (anchor.did, anchor.handle):
+        return None
+    path = [(anchor, node)]
+    seen = {anchor.uri}
+    cursor = node
+    for _ in range(DEPTH):
+        cursor = cursor.get("parent")
+        parent = _post(cursor)
+        if not parent or parent.uri in seen or parent.uri != path[-1][0].parent:
+            break
+        seen.add(parent.uri)
+        path.append((parent, cursor))
+
+    # Ancestors normally omit their other replies. At most once, check the
+    # nearest change of author where another reply is known to exist.
+    for i in range(1, len(path)):
+        post, cursor = path[i]
+        count = cursor["post"].get("replyCount")
+        if (
+            post.did == path[i - 1][0].did
+            or cursor.get("replies")
+            or type(count) is not int
+            or count <= 1
+        ):
+            continue
+        if active and not active():
+            break
+        try:
+            extra = _fetch(requests, post.uri, CONTEXT_DEPTH, 0, MAX_BYTES // 4)
+        except RateLimited:
+            break  # Keep the original path even if extra context is unavailable.
+        if (
+            (same := _post(extra))
+            and same.uri == post.uri
+            and same.parent == post.parent
+            and (extra["post"].get("cid") == cursor["post"].get("cid"))
+        ):
+            path[i] = post, extra
+        break
+
+    posts = []
+    branched = False
+    for i in reversed(range(len(path))):
+        post, cursor = path[i]
+        posts.append(post)
+        if i == 0:
+            index = len(posts) - 1
+            branched |= _append_self_replies(posts, cursor, seen, DEPTH)
+        elif post.did != path[i - 1][0].did:
+            branched |= _append_self_replies(posts, cursor, seen, CONTEXT_DEPTH)
+    return Thread(posts, index, branched)
+
+
+def read(target, *, requests=None, active=None):
+    """Use only the cached, public AppView. Never follow redirects or record links."""
     parts = bluesky_post(urlsplit(target))
     if not parts:
         return None
     actor, key = parts
-    query = urlencode(
-        {
-            "uri": f"at://{actor}/app.bsky.feed.post/{key}",
-            "depth": DEPTH,
-            "parentHeight": DEPTH,
-        }
-    )
-    try:
-        with closing(HTTPSConnection("public.api.bsky.app", timeout=8)) as client:
-            client.request(
-                "GET", f"/xrpc/app.bsky.feed.getPostThread?{query}", headers=HEADERS
-            )
-            with client.getresponse() as response:
-                if response.status != 200:
-                    return None
-                data = response.read(MAX_BYTES + 1)
-        if len(data) <= MAX_BYTES:
-            return _chain(_obj(json.loads(data)).get("thread"), actor, key)
-    except (OSError, HTTPException, ValueError, RecursionError):
-        return None
+    requests = requests or PublicReads()
+    uri = f"at://{actor}/app.bsky.feed.post/{key}"
+    node = _fetch(requests, uri, DEPTH, DEPTH, MAX_BYTES)
+    return _chain(node, actor, key, requests, active)

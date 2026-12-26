@@ -1,5 +1,8 @@
 from unittest.mock import MagicMock, call, patch
 
+from slack_sdk.errors import SlackApiError
+from slack_sdk.models.blocks import Block
+
 from bleau.replies import HINT
 from bleau.threads_preview import HEADERS, MAX_HTML
 from tests.test_bot import BotFixture
@@ -43,22 +46,94 @@ class ThreadsPreviewTest(BotFixture):
         self.client.chat_postMessage.assert_called_once()
         reply = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual((reply["channel"], reply["thread_ts"]), ("C", "root"))
-        self.assertEqual(reply["text"], f"<{EMBED}>\n{HINT}")
-        self.assertEqual(reply["blocks"][1]["text"]["text"], reply["text"])
+        self.assertFalse(reply["unfurl_links"] or reply["unfurl_media"])
+        self.assertIn("Loading the Threads post", reply["text"])
+        self.client.chat_update.assert_called_once()
+        reply = self.client.chat_update.call_args.kwargs
+        self.assertEqual(reply["ts"], "reply")
+        self.assertIn(EMBED, reply["text"])
+        self.assertIn(HINT, reply["text"])
+        self.assertEqual(reply["blocks"][0]["type"], "header")
+        self.assertIn("Ab_c-42|@example.user", str(reply["blocks"][1]))
+        self.assertNotIn("Another post", str(reply))
+        self.assertNotIn("<!channel>", reply["text"])
+        self.assertEqual(reply["blocks"][-1]["elements"][0]["url"], EMBED)
+        for block in Block.parse_all(reply["blocks"]):
+            block.validate_json()
         self.assertEqual(
-            reply["blocks"][0]["text"],
+            reply["blocks"][2]["text"],
             {
                 "type": "plain_text",
-                "text": "@example.user\nOne & two\n<!channel> <@U123> link",
+                "text": "One & two\n<!channel> <@U123> link",
             },
         )
-        self.assertFalse(reply["unfurl_links"] or reply["unfurl_media"])
         self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
         entry = self.state.history.local("C")["recent"][0]
         self.assertEqual((entry["feature"], entry["site"]), ("threads", "threads.com"))
         self.assertIn("preview_ready", entry["steps_ms"])
         for secret in ("example.user", "Ab_c-42", "secret", "One & two"):
             self.assertNotIn(secret, " ".join(self.state.db.iterdump()))
+
+    def test_avatar_embed_time_alt_text_and_quote_boundary(self):
+        html = """
+        <div class="AvatarContainer"><a><img class="img" src="https://cdninstagram.com/avatar.jpg"></a></div>
+        <div class="AuthorIdentity"><a><span>example.user</span></a></div>
+        <span class="BodyTextContainer">Original</span>
+        <div class="SoloMediaContainer"><img src="https://cdninstagram.com/photo.jpg" alt="Sunset"></div>
+        <div class="PostDateContainer"><span class="Timestamp">11:07 PM · Jul 5, 2023</span></div>
+        <div class="QuotedPost">
+          <div class="SoloMediaContainer"><img src="https://cdninstagram.com/quoted.jpg"></div>
+          <span class="BodyTextContainer">Quoted</span>
+        </div>"""
+        self.http.getresponse.return_value = response(data=html.encode())
+        self.client.chat_update.side_effect = [
+            SlackApiError("avatar", {"error": "invalid_blocks"}),
+            {"ts": "reply"},
+        ]
+        self.send(POST)
+        before, after = [
+            c.kwargs["blocks"] for c in self.client.chat_update.call_args_list
+        ]
+        self.assertIn("avatar.jpg", str(before[1]))
+        self.assertNotIn("avatar.jpg", str(after))
+        self.assertIn(
+            {"type": "plain_text", "text": "11:07 PM · Jul 5, 2023"},
+            after[1]["elements"],
+        )
+        self.assertNotIn("<!date", str(after))
+        self.assertIn("photo.jpg", str(after))
+        self.assertEqual(
+            next(b for b in after if b["type"] == "image")["alt_text"], "Sunset"
+        )
+        self.assertNotIn("quoted", str(after).lower())
+        self.http.request.assert_called_once()
+        self.client.chat_postMessage.assert_called_once()
+
+    def test_invalid_identity_is_not_used_for_links_or_captions(self):
+        self.http.getresponse.return_value = response(
+            data=b"""
+        <img class="AvatarImage" src="https://cdninstagram.com.evil.test/profile.png">
+        <div class="AuthorIdentity">bad|&lt;!here&gt;</div>
+        <span class="BodyTextContainer">Original</span>
+        <time datetime="not a date">&lt;!channel&gt;</time>"""
+        )
+        self.send(POST)
+        msg = self.client.chat_update.call_args.kwargs
+        self.assertNotIn("evil.test", str(msg))
+        self.assertNotIn("<!here>", str(msg))
+        self.assertNotIn("<!channel>", str(msg))
+        self.assertIn("Original", str(msg))
+        self.assertIn("View on Threads", str(msg))
+
+    def test_machine_readable_time_is_localized(self):
+        self.http.getresponse.return_value = response(
+            data=b"""
+        <div class="AuthorIdentity">example.user</div>
+        <span class="BodyTextContainer">Original</span>
+        <time datetime="2026-12-25T21:59:36Z">Dec 25</time>"""
+        )
+        self.send(POST)
+        self.assertIn("<!date^1798235976^", str(self.client.chat_update.call_args))
 
     def test_share_uses_only_the_post_code_from_the_redirect(self):
         self.http.getresponse.side_effect = [
@@ -75,7 +150,7 @@ class ThreadsPreviewTest(BotFixture):
                 call("GET", "/t/Ab_c-42/embed", headers=HEADERS),
             ],
         )
-        self.assertIn(EMBED, self.client.chat_postMessage.call_args.kwargs["text"])
+        self.assertIn(EMBED, self.client.chat_update.call_args.kwargs["text"])
 
     def test_bad_share_destinations_are_never_followed_or_posted(self):
         for i, redirect in enumerate(
@@ -105,19 +180,17 @@ class ThreadsPreviewTest(BotFixture):
                 response(200, b'<span class="BodyTextContainer">incomplete'),
                 response(200, HTML + b"x" * MAX_HTML),
                 response(302, location="https://other.test"),
-                response(429),
                 TimeoutError(),
             ]
         ):
             self.http.getresponse.side_effect = [result]
             self.send(POST, str(i))
-            self.client.chat_postMessage.assert_called_once_with(
-                channel="C",
-                thread_ts="parent",
-                text=f"<{EMBED}>\n{HINT}",
-                unfurl_links=False,
-                unfurl_media=False,
-            )
+            self.client.chat_postMessage.assert_called_once()
+            result = self.client.chat_update.call_args.kwargs
+            self.assertIn(EMBED, result["text"])
+            self.assertIn(HINT, result["text"])
+            self.assertIn("Retry preview", str(result["blocks"]))
+            self.assertNotIn("other.test", str(result))
             self.assertIn(
                 "link_only", self.state.history.local("C")["recent"][0]["steps_ms"]
             )
@@ -128,9 +201,9 @@ class ThreadsPreviewTest(BotFixture):
             data=b'<span class="BodyTextContainer">' + b"x" * 3001 + b"</span>"
         )
         self.send(POST)
-        blocks = self.client.chat_postMessage.call_args.kwargs["blocks"]
-        self.assertEqual(blocks[0]["text"]["text"], "x" * 2999 + "…")
-        self.assertIn(EMBED, blocks[1]["text"]["text"])
+        blocks = self.client.chat_update.call_args.kwargs["blocks"]
+        self.assertEqual(blocks[2]["text"]["text"], "x" * 2999 + "…")
+        self.assertIn(EMBED, str(blocks[-1]))
 
     def test_only_post_and_share_links_trigger_lookups(self):
         self.send(

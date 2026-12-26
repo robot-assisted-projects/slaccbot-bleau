@@ -8,9 +8,11 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | --- | --- |
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
 | Twitter or X post | The public conversation appears automatically, with inline photos and separate MP4 uploads in the same Slack thread. |
-| Public Bluesky post | The author’s thread appears automatically with inline photos. Native videos follow as MP4 files in the same Slack thread. |
-| Public Threads post | The public embed link and available text, photos and videos. You can read the preview in Slack without a Threads account. |
+| Public Bluesky post | The public conversation appears with author bylines, reply targets, inline photos and separate MP4 uploads. |
+| Public Threads post | A preview of the shared post with its public embed, available author details, text, photos and separate video uploads. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
+
+### Twitter and X
 
 Paste a Twitter/X post link to read the conversation in Slack. Slaccbot immediately replies **⏳ Unrolling the Twitter thread…** and replaces that reply with the conversation or a retry notice. Delete the progress reply to cancel. Additional pages and videos follow in the same thread, so you can read the posts while videos download. No reaction is needed.
 
@@ -22,13 +24,25 @@ The bot automatically uploads distinct videos from the displayed posts, includin
 
 If FxTwitter cannot retrieve the conversation, the bot offers **Retry thread** and a fallback xnotme link. Non-post X links still get the xnotme link. Video failures are explained in the thread. **Retry videos** appears for temporary failures or an unconfirmed Slack upload. The bot checks the saved Slack file ID before retrying an uncertain upload, skips successful clips and keeps the original list even if a later response omits a clip. Existing 🧵 and 📺 controls on older link replies continue to work.
 
-Paste a `bsky.app/profile/…/post/…` link anywhere in a channel or thread where the bot listens. Slaccbot looks up the shared post through [Bluesky’s public thread API](https://bsky.network/docs/bluesky-api/viewing-threads/) without signing in. You can share a post from the middle. Slaccbot follows the author’s connected posts in both directions, numbers them in order and stops where the author branches into multiple replies. It skips other people’s replies, quoted posts and external video cards. Private, deleted or missing posts can interrupt the thread. Long threads use up to four Slack replies and always include the shared post.
+### Bluesky
 
-Photos appear with their posts and include the author’s alt text when available. If Slack rejects the images, Slaccbot keeps the text and links to the photos. Each distinct native Bluesky video from the displayed posts gets a separate upload labeled with its post number. The media worker uses yt-dlp’s Bluesky extractor through the proxy and applies the usual 1 GB limit and video checks. Deleting a reply with ❌ cancels its queued clips. If a clip fails, Slaccbot tries the remaining clips and reports missing media.
+Paste a `bsky.app/profile/…/post/…` link, including one from the middle of an exchange. Slaccbot replaces **⏳ Unrolling the Bluesky thread…** with the conversation or a link and **Retry thread**. The earliest available post comes first. Each byline links to its post and shows the author’s available name, avatar and local post time. Reply labels identify the parent, including its number when another post comes between them. **Shared post** marks the link you pasted.
 
-The Threads listener recognizes `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It removes tracking parameters and reads the public embed from www.threads.com without cookies or credentials. For short share links it asks Threads for the post address first. If Threads cannot resolve the share, the bot skips it. Private or deleted posts may be unavailable. The preview covers the original post and excludes quoted posts and replies.
+Slaccbot follows the [public reply chain](https://bsky.network/docs/bluesky-api/viewing-threads/) across authors and includes connected self-replies until they branch. It skips side conversations, quotes and external video cards. Deleted or hidden posts can interrupt the chain. The bot keeps the shared post in view across up to four Slack messages. If Slack rejects a photo, the bot offers a link to it. Each distinct native video from a displayed post gets a separate upload with the post number and author.
 
-Slack displays photos from Meta's CDN inline. Long galleries split across replies. The media worker downloads each distinct MP4 from cdninstagram.com or fbcdn.net through the proxy, checks the 1 GB limit and verifies the video stream with ffprobe. Videos arrive separately in the same Slack thread. If a transfer fails, the bot keeps the preview, tries the remaining clips and reports missing media. Signed media links can expire. Only the embed link appears when Threads supplies no usable text or media.
+The bot uses [Bluesky’s cached public API](https://bsky.network/docs/rate-limits/) without signing in. One request usually supplies the conversation. If an earlier author received multiple replies and the response omitted them, the bot can make one smaller request at the nearest such exchange to look for that author’s continuation. It keeps the original conversation if that check fails. Video downloads use yt-dlp’s Bluesky extractor through the proxy and make separate requests.
+
+### Threads
+
+The bot accepts `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It strips tracking parameters. A short share link needs one HEAD request to identify the post first. The bot skips unresolved shares. It then replaces **⏳ Loading the Threads post…** with the public post or an embed link and **Retry preview**.
+
+The preview uses one public embed request without cookies or credentials. It covers the shared post only. [Meta’s conversation API](https://www.postman.com/meta/threads/documentation/dht3nzz/threads-api?entity=request-34203612-74fb48b1-ad1a-480e-b200-4dcdb8126a2f) requires authorization and covers the authorized user’s own posts. Slaccbot excludes quoted posts and replies. The author’s handle links to the post and **Open embed** opens the public preview. Times without a time zone appear as supplied by Threads.
+
+Photos appear inline with available alt text. Long galleries split across up to four Slack messages. The media worker downloads each distinct MP4 from cdninstagram.com or fbcdn.net through the proxy. Captions link to the post. Signed media links can expire.
+
+### Preview controls and limits
+
+For both Bluesky and Threads, **Delete** or ❌ cancels a pending preview or removes one reply and cancels its queued clips. The bot shares simultaneous requests for the same resource, respects **Retry-After** on rate limits and pauses for a minute if a 429 response gives no delay. Retries are manual. A video download rate limit stops the remaining clips and pauses new downloads from that service for a minute. Other video failures leave the preview in place while the bot tries the remaining clips and reports missing media. Videos follow the usual 1 GB limit and ffprobe checks.
 
 Each listener reply includes “react with ❌ to delete this reply”. Anyone can react with that `:x:` emoji. The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
 
@@ -64,6 +78,8 @@ SQLite records channel and thread keys, known site labels, listener decisions, s
 For uploads, a trace distinguishes getting an upload URL, connecting, sending the bytes, waiting for Slack’s receipt and sharing the file in the thread. It records file size, progress every 4 MiB, and recognized Slack or HTTP errors. A transfer has up to 20 minutes to send the file, with a 90-second limit per 256 KiB chunk. Sent bytes measure progress on the server. Only Slack can confirm the post. A timeout during the final share can leave the result uncertain, so the bot avoids automatic reposts. Global failure reports contain grouped averages. Earlier records without error codes can support a likely explanation based on timing alone.
 
 Queries exclude records exactly 24 hours after arrival. Startup and a once-per-minute cleanup remove expired rows even during idle periods. No older messages are backfilled. Separate bookkeeping keeps event IDs for 24 hours, rate-limit entries for one hour, and listener reply identifiers until deletion so ❌ still works later. To recognize follow-ups across restarts, the bot keeps the channel, thread, member, scope and last question and answer timestamps for 24 hours after the latest answer. It stores no conversation text. The 24-hour window applies to this installation's diagnostics. Slack posts and data sent to DeepSeek have their own retention policies.
+
+For a pending Bluesky or Threads preview, the bot keeps the Slack reply and parent identifiers, public reporting flag, listener and site labels, and a hash of the normalized target. A retry button can request only that target. The bot clears the retry record when it delivers the first page or deletes the reply.
 
 For Twitter retries, Slaccbot keeps the post ID, Slack reply and parent identifiers, public reporting flag and any retry notice identifier. Video bookkeeping includes hashes of the original clip paths, completion status and Slack file IDs awaiting confirmation. Pending actions survive restarts until completed or the source reply is deleted by the bot. SQLite stores no tweet text, profile names, media URLs or media.
 

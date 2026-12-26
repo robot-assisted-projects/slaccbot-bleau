@@ -707,7 +707,7 @@ class TwitterVideoTest(BotFixture):
         state.consume_twitter_tv("C", "reply")
         self.assertIsNone(state.claim_twitter_tv("C", "reply"))
         self.assertIsNotNone(state.claim_twitter("C", "reply"))
-        state.release_twitter("C", "reply")
+        state.release_expansion("C", "reply")
 
 
 class TwitterVideoExtractionTest(BotFixture):

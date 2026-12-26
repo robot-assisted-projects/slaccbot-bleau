@@ -1,10 +1,12 @@
 """Slack bookkeeping and bounded diagnostic history in a per-workspace database."""
 
+import hashlib
 import sqlite3
 import threading
 import time
 
 from .diagnostics import DAY, Context, History
+from .listeners import Decision
 from .threads import SupportThreads
 
 
@@ -24,6 +26,12 @@ class State:
             CREATE INDEX IF NOT EXISTS event_age ON events(created);
             CREATE TABLE IF NOT EXISTS replies (
                 channel TEXT, ts TEXT, file TEXT UNIQUE, UNIQUE(channel,ts)
+            );
+            CREATE TABLE IF NOT EXISTS preview_retries (
+                channel TEXT, ts TEXT, thread TEXT, public INTEGER,
+                feature TEXT, site TEXT, target_hash TEXT,
+                PRIMARY KEY(channel,ts),
+                FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS twitter_links (
                 channel TEXT, ts TEXT, thread TEXT, public INTEGER, post_id TEXT,
@@ -130,6 +138,7 @@ class State:
         ts=None,
         file=None,
         *,
+        preview=None,
         twitter=None,
         twitter_tv=None,
         video_retry_of=None,
@@ -155,6 +164,20 @@ class State:
                     "UPDATE twitter_tv_progress SET done=1, file=NULL "
                     "WHERE channel=? AND ts=? AND video=? AND file=?",
                     (channel, source_ts, clip, file),
+                )
+            if preview:
+                context, decision = preview
+                self.db.execute(
+                    "INSERT OR IGNORE INTO preview_retries VALUES (?,?,?,?,?,?,?)",
+                    (
+                        channel,
+                        ts,
+                        context.thread,
+                        context.public,
+                        decision.feature,
+                        decision.site,
+                        hashlib.sha256(decision.target.encode()).hexdigest(),
+                    ),
                 )
             if twitter:
                 context, post_id = twitter
@@ -186,7 +209,29 @@ class State:
                     "DELETE FROM twitter_links WHERE channel=? AND ts=?",
                     (channel, expanded_from),
                 )
+                self.db.execute(
+                    "DELETE FROM preview_retries WHERE channel=? AND ts=?",
+                    (channel, expanded_from),
+                )
             return True
+
+    def claim_preview(self, channel, ts, target):
+        """Bind Slack's button value to the normalized link without storing the URL."""
+        if not isinstance(target, str) or not target.isascii() or len(target) > 2048:
+            return None
+        with self.lock:
+            if (channel, ts) in self.expanding:
+                return None
+            row = self.db.execute(
+                "SELECT thread,public,feature,site FROM preview_retries "
+                "WHERE channel=? AND ts=? AND target_hash=?",
+                (channel, ts, hashlib.sha256(target.encode()).hexdigest()),
+            ).fetchone()
+            if row:
+                self.expanding.add((channel, ts))
+                return Context(channel, row[0], bool(row[1])), Decision(
+                    row[2], row[3], target
+                )
 
     def twitter_video_source(self, channel, ts):
         with self.lock:
@@ -209,7 +254,7 @@ class State:
                 self.expanding.add((channel, ts))
                 return Context(channel, row[0], bool(row[1])), row[2]
 
-    def release_twitter(self, channel, ts):
+    def release_expansion(self, channel, ts):
         with self.lock:
             self.expanding.discard((channel, ts))
 

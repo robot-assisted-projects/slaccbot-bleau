@@ -31,16 +31,20 @@ tracks uploads for a page and twitter_video tracks each clip. Retry videos
 checks unconfirmed Slack shares and skips successful uploads. Delete removes
 one reply and cancels its queued uploads. Older links still support :thread:
 (twitter_thread) and :tv: reactions. Buttons need Slack interactivity enabled.
-Bluesky bsky.app/profile/.../post/... links automatically show the author's
-connected public posts in order with inline photos, up to four Slack replies.
-No reaction is needed. The thread stops at ambiguous branches. Each bluesky_video
-record covers a distinct native clip uploaded separately in the same Slack thread.
-Quotes and external cards are skipped. For Bluesky thread_unavailable, check
-the public link and share it again later. partial_thread means Slack received
-only some replies. Threads supports threads.com and
-threads.net /@handle/post/, /t/ and /share/ links. It reads the public embed
-without signing in. preview_ready means the reply includes post text, media_only
-means photos or videos without text, and link_only means only the link was available.
+Bluesky bsky.app/profile/.../post/... links show the public conversation across
+authors and their connected self-replies until they branch. The bot marks the
+shared post and shows bylines, reply targets and inline photos in up to four
+Slack replies. One public lookup plus at most one extra for another author's
+continuation can miss posts. Quotes and external cards are skipped. Each
+bluesky_video record covers a distinct native clip from a displayed post.
+Threads accepts threads.com and threads.net /@handle/post/, /t/ and /share/ links.
+Only the shared public embed is available, without quotes or conversation replies.
+preview_ready means the post includes text, media_only means photos or videos
+without text, and link_only means only the embed link was available.
+For both sites the bot replaces a progress message. Delete cancels work.
+Use Retry thread for thread_unavailable or Retry preview for embed_unavailable.
+For rate_limited wait before retrying. Video rate limits stop the remaining
+downloads. partial_thread means Slack received only some pages.
 Threads photos display inline. Each Threads carousel uses one media queue slot
 for its videos. The worker downloads direct Meta CDN MP4s and checks size and
 video streams. Each threads_video record covers one clip. partial_media means

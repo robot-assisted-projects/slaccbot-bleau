@@ -1,20 +1,27 @@
 """Render FxTwitter data as Slack blocks. Only trusted labels go into mrkdwn."""
 
 import re
-from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from . import twitter_videos
 from .diagnosis import CAUSES, STAGES
 from .fxtwitter import HANDLE, parent_id
 from .media_limits import MAX_BYTES, MAX_SIZE_LABEL, SLACK_GB
+from .thread_blocks import MAX_MESSAGES as MAX_MESSAGES
+from .thread_blocks import (
+    Entry,
+    button,
+    byline,
+    context,
+    pages,
+    reply_to,
+    section,
+    text,
+)
 
 PHOTO = re.compile(
     r"https://pbs\.twimg\.com/media/[a-zA-Z0-9_-]{1,128}\.(?:jpg|png|jpeg|gif)"
     r"(?:\?name=(?:orig|large|medium|small))?"
 )
-MAX_MESSAGES = 4
-PAGE_CHARS = 12000
 
 VIDEO_ERRORS = {
     "rate_limited": "X is temporarily limiting video downloads.",
@@ -135,29 +142,7 @@ OPEN = "twitter_open"  # Older replies still have a View on X button.
 OPEN_XNOTME = "twitter_open_xnotme"
 
 
-@dataclass(frozen=True)
-class Page:
-    text: str
-    blocks: list
-    clips: dict
-
-
-def _text(value, kind="plain_text"):
-    return {"type": kind, "text": value}
-
-
-def _section(value, kind="plain_text"):
-    return {"type": "section", "text": _text(value, kind)}
-
-
-def _context(*elements):
-    return {"type": "context", "elements": list(elements)}
-
-
 def actions(post_path=None, retry=None):
-    def button(label, action, **kwargs):
-        return {"type": "button", "action_id": action, "text": _text(label), **kwargs}
-
     buttons = []
     if post_path:
         buttons.append(
@@ -172,8 +157,8 @@ def actions(post_path=None, retry=None):
 
 def notice(message, hint, *, post_path=None, retry=None):
     return [
-        _section(message, "mrkdwn"),
-        _context(_text(hint)),
+        section(message, "mrkdwn"),
+        context(text(hint)),
         actions(post_path, retry),
     ]
 
@@ -182,28 +167,17 @@ def _byline(post, number, count, shared, positions):
     author = post["author"]
     handle = author["screen_name"]
     url = f"https://x.com/{handle}/status/{post['id']}"
-    elements = []
     avatar = author.get("avatar_url")
-    if isinstance(avatar, str) and AVATAR.fullmatch(avatar):
-        elements.append(
-            {"type": "image", "image_url": avatar, "alt_text": f"@{handle}"}
-        )
-    name = author.get("name")
-    if isinstance(name, str) and name.strip():
-        elements.append(_text(" ".join(name.split())[:100]))
-    details = [f"*<{url}|@{handle}>*"]
-    ts = post.get("created_timestamp")
-    if type(ts) is int and 0 < ts < 10000000000:
-        fallback = datetime.fromtimestamp(ts, UTC).strftime("%b %d, %Y %H:%M UTC")
-        details.append(
-            f"<!date^{ts}^{{date_short_pretty}} at {{time}}^{url}|{fallback}>"
-        )
-    if count > 1:
-        details.append(f"{number}/{count}")
-        if shared:
-            details.append("📌 Shared post")
-    elements.append(_text("  ·  ".join(details), "mrkdwn"))
-    yield _context(*elements)
+    yield byline(
+        url,
+        handle,
+        avatar=avatar if isinstance(avatar, str) and AVATAR.fullmatch(avatar) else None,
+        name=author.get("name"),
+        ts=post.get("created_timestamp"),
+        number=number,
+        count=count,
+        shared=shared,
+    )
     parent = parent_id(post)
     if not parent:
         return
@@ -211,10 +185,9 @@ def _byline(post, number, count, shared, positions):
         parent, (None, post["replying_to"].get("screen_name"))
     )
     if isinstance(target, str) and HANDLE.fullmatch(target):
-        line = f"↳ Replying to <https://x.com/{target}/status/{parent}|@{target}>"
-        if position and position != number - 1:
-            line += f"  ·  Post {position}"
-        yield _context(_text(line, "mrkdwn"))
+        yield reply_to(
+            f"https://x.com/{target}/status/{parent}", target, position, number
+        )
 
 
 def _media(post, number, clips):
@@ -240,21 +213,10 @@ def _media(post, number, clips):
                 )
     yield from images
     if clips:
-        yield _context(_text("🎬 Video uploads separately in this Slack thread."))
+        yield context(text("🎬 Video uploads separately in this Slack thread."))
     elif media.get("videos") or (not images and not post["text"].strip()):
         label = "View video on X" if media.get("videos") else "View post on X"
-        yield _section(f"<https://x.com/i/status/{post['id']}|{label}>", "mrkdwn")
-
-
-def without_images(blocks, *, photos=False):
-    """Slack validates remote images. Preserve text and original photo links."""
-    for block in blocks:
-        if block["type"] == "context":
-            yield _context(*(e for e in block["elements"] if e["type"] != "image"))
-        elif photos and block["type"] == "image":
-            yield _section(f"<{block['image_url']}|Open photo>", "mrkdwn")
-        else:
-            yield block
+        yield section(f"<https://x.com/i/status/{post['id']}|{label}>", "mrkdwn")
 
 
 def messages(posts, post_id, hint, *, upload_videos=True):
@@ -270,60 +232,20 @@ def messages(posts, post_id, hint, *, upload_videos=True):
     if participants > 1:
         title = f"🧵 Twitter conversation · {count} posts · {participants} participants"
 
-    pages = [[]]
-    size = used = anchor_page = 0
+    entries = []
     for number, post in enumerate(posts, 1):
         shared = post["id"] == post_id
-        byline = list(_byline(post, number, count, shared, positions))
         clips = twitter_videos.labeled(post, number) if upload_videos else {}
-        body = post["text"].strip()
-        # A long-form post can itself exceed one Slack message.
-        for start in range(0, max(1, len(body)), PAGE_CHARS):
-            part = body[start : start + PAGE_CHARS]
-            blocks = list(byline)
-            blocks.extend(
-                _section(chunk)
-                for offset in range(0, len(part), 3000)
-                if (chunk := part[offset : offset + 3000].strip())
+        entries.append(
+            Entry(
+                list(_byline(post, number, count, shared, positions)),
+                post["text"],
+                list(_media(post, number, clips)),
+                clips,
+                shared,
             )
-            if start + PAGE_CHARS >= len(body):
-                blocks.extend(_media(post, number, clips))
-            if used and (used + 1 + len(blocks) > 47 or size + len(part) > PAGE_CHARS):
-                pages.append([])
-                size = used = 0
-            if shared and not start:
-                anchor_page = len(pages) - 1
-            if used:
-                used += 1  # divider
-            pages[-1].append((blocks, clips))
-            used += len(blocks)
-            size += len(part)
-
-    start = max(0, anchor_page + 1 - MAX_MESSAGES)
-    selected = pages[start : start + MAX_MESSAGES]
-    seen = set()
-    for index, page in enumerate(selected, 1):
-        heading = title
-        if len(selected) > 1:
-            heading += f"  ·  Part {index}/{len(selected)}"
-        blocks = [{"type": "header", "text": _text(heading)}]
-        clips = {}
-        for group, videos in page:
-            if len(blocks) > 1:
-                blocks.append({"type": "divider"})
-            blocks.extend(group)
-            for key, video in videos.items():
-                if key not in seen:
-                    seen.add(key)
-                    clips[key] = video
-        footer = hint
-        if len(pages) > MAX_MESSAGES and index == len(selected):
-            footer = "This thread is too long to show in full here.\n" + hint
-        elif index == 1 and parent_id(posts[0]):
-            footer = "Some earlier posts were unavailable.\n" + hint
-        blocks.extend([_context(_text(footer)), actions(post_path)])
-        yield Page(
-            f"{heading} · @{handle} · <https://x.com{post_path}|View on X>\n{footer}",
-            blocks,
-            clips,
         )
+    source = f"@{handle} · <https://x.com{post_path}|View on X>"
+    yield from pages(
+        entries, title, source, actions(post_path), hint, earlier=parent_id(posts[0])
+    )
