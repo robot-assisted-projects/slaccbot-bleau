@@ -421,7 +421,7 @@ class TwitterThreadTest(BotFixture):
         self.assertIn("Retry thread", str(failure["blocks"]))
         self.assertEqual(
             [b["url"] for b in failure["blocks"][-1]["elements"] if "url" in b],
-            ["https://x.com/i/status/102", "https://xnotme.com/i/status/102"],
+            ["https://xnotme.com/i/status/102"],
         )
         self.assertNotIn("Try xnotme", str(failure["blocks"]))
         self.assertEqual(failure["ts"], "reply")
@@ -516,8 +516,10 @@ class TwitterThreadTest(BotFixture):
         pages = [self.client.chat_update.call_args, *posted[1:]]
         for page, ts in zip(pages, ids, strict=True):
             self.assertLessEqual(len(page.kwargs["blocks"]), 50)
-            self.assertIn(
-                "https://xnotme.com/example/status/102", str(page.kwargs["blocks"][-1])
+            buttons = page.kwargs["blocks"][-1]["elements"]
+            self.assertEqual(
+                [b["url"] for b in buttons if "url" in b],
+                ["https://xnotme.com/example/status/102"],
             )
             self.assertIn(HINT, page.kwargs["text"])
             self.assertIsNotNone(self.state.lookup("C", ts))
@@ -610,12 +612,10 @@ class TwitterThreadTest(BotFixture):
         )
         self.assertEqual(
             [e["action_id"] for e in blocks[-1]["elements"]],
-            ["twitter_open", "twitter_open_xnotme", "twitter_delete"],
+            ["twitter_open_xnotme", "twitter_delete"],
         )
-        self.assertEqual(
-            blocks[-1]["elements"][0]["url"], "https://x.com/example/status/102"
-        )
-        xnotme = blocks[-1]["elements"][1]
+        self.assertIn("https://x.com/example/status/102|@example", str(blocks))
+        xnotme = blocks[-1]["elements"][0]
         self.assertEqual(xnotme["text"]["text"], "View on xnotme")
         self.assertEqual(xnotme["url"], "https://xnotme.com/example/status/102")
         for block in Block.parse_all(blocks):

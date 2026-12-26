@@ -131,7 +131,7 @@ AVATAR = re.compile(
 DELETE = "twitter_delete"
 RETRY_THREAD = "twitter_retry_thread"
 RETRY_VIDEO = "twitter_retry_video"
-OPEN = "twitter_open"
+OPEN = "twitter_open"  # Older replies still have a View on X button.
 OPEN_XNOTME = "twitter_open_xnotme"
 
 
@@ -160,7 +160,6 @@ def actions(post_path=None, retry=None):
 
     buttons = []
     if post_path:
-        buttons.append(button("View on X", OPEN, url=f"https://x.com{post_path}"))
         buttons.append(
             button("View on xnotme", OPEN_XNOTME, url=f"https://xnotme.com{post_path}")
         )
