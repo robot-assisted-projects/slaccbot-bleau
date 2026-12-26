@@ -14,6 +14,7 @@ from slack_sdk.socket_mode.response import SocketModeResponse
 from . import activity
 from .bot import Bot
 from .changes import GitHub
+from .reviews import ReviewPoller
 from .state import State
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ def main():
     state.history.service("socket_connected", "success")
     logger.info("Connected to Slack Socket Mode")
     connected = True
+    reviews = ReviewPoller(github, state) if github else None
     next_sync = 0
     while True:
         current = socket.is_connected()
@@ -77,6 +79,8 @@ def main():
                 "socket_connected", "success" if current else "failed"
             )
             connected = current
+        if reviews:
+            reviews.schedule(bot.proposals)
         if time.monotonic() >= next_sync:
             try:
                 with activity.claim():

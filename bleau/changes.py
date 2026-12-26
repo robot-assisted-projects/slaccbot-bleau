@@ -13,6 +13,13 @@ from .services import ask_pi
 REPO = "robot-assisted-projects/slaccbot-bleau"
 OWNER = "fine-fiddle"
 ROBOT = "robot-assistant"
+PROPOSAL_BRANCH = re.compile(r"bleau/[a-f0-9]{20}")
+
+COMMIT_REVISION = """
+mutation Revise($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) { commit { oid } }
+}
+"""
 
 
 class ApprovalRequired(Exception):
@@ -104,7 +111,7 @@ class GitHub:
         self.token = token
 
     def api(self, path, **body):
-        prefix = "" if path == "/user" else "/repos/" + REPO
+        prefix = "" if path in ("/user", "/graphql") else "/repos/" + REPO
         req = Request(
             "https://api.github.com" + prefix + path,
             json.dumps(body).encode() if body else None,
@@ -116,6 +123,43 @@ class GitHub:
         )
         with urlopen(req, timeout=20) as response:
             return json.load(response)
+
+    def pages(self, path):
+        separator = "&" if "?" in path else "?"
+        for page in range(1, 11):
+            rows = self.api(f"{path}{separator}per_page=100&page={page}")
+            if not isinstance(rows, list):
+                raise ValueError("expected GitHub list")
+            yield from rows
+            if len(rows) < 100:
+                return
+        raise ValueError("GitHub result too large")
+
+    def commit_revision(self, branch, head, number, edits):
+        """Only append to the exact commit reviewed, even if a push races us."""
+        if not PROPOSAL_BRANCH.fullmatch(branch):
+            raise ApprovalRequired("unexpected revision branch")
+        additions = [
+            {"path": path, "contents": base64.b64encode(text.encode()).decode()}
+            for path, text in edits.items()
+        ]
+        result = self.api(
+            "/graphql",
+            query=COMMIT_REVISION,
+            variables={
+                "input": {
+                    "branch": {"repositoryNameWithOwner": REPO, "branchName": branch},
+                    "expectedHeadOid": head,
+                    "message": {"headline": f"Address review feedback on PR #{number}"},
+                    "fileChanges": {"additions": additions},
+                }
+            },
+        )
+        if (
+            result.get("errors")
+            or not result["data"]["createCommitOnBranch"]["commit"]["oid"]
+        ):
+            raise RuntimeError("revision not confirmed")
 
     def checked_base(self):
         if self.api("/user")["login"] != ROBOT:

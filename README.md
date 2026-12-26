@@ -23,6 +23,12 @@ Each listener reply includes “react with ❌ to delete this reply”. Anyone c
 
 Any workspace member can mention **@Slaccbot Bleau** in **#slaccbot-bleau-modifications** with a request such as “Add another publisher to the archive listener”. Use a real Slack mention. The bot acknowledges in the thread and posts the resulting draft PR link in the same channel. **Do not send secrets.** Pi sends the request and selected repository files to DeepSeek. Proposed code is public. DMs are reserved for future use and currently do nothing.
 
+### Ask Pi to revise a pull request
+
+Members of **robot-assisted-projects** can open a Slaccbot PR on GitHub, choose **Files changed → Review changes → Request changes** and submit a summary, inline comments or both. Review the latest commit. Pi receives the reviewer's feedback and the editable files at that commit through DeepSeek. Keep secrets out of reviews. Ordinary comments, approvals and reviews from outside the organization do not trigger Pi.
+
+Slaccbot checks about once a minute when the proposal queue is available. It groups pending requests for the same commit. Look for a new commit on the **same PR**. Slaccbot sends no extra Slack message. To iterate, submit a new change request on the updated commit. Only @fine-fiddle can give the required owner approval.
+
 ### Ask what happened
 
 Mention **@Slaccbot Bleau** in an internal channel the bot has joined. A mention goes to a single handler, so links in a question won't trigger another download. Answers appear in the thread.
@@ -110,6 +116,14 @@ The bot checks the robot identity, owner file, owner access and [active rules on
 Pi has up to one hour to generate each proposal, in addition to queue time and GitHub checks. It handles one proposal at a time. The bot accepts up to 80 editable source files totaling 300,000 bytes. If drafting fails, Slack reports the failed step. Diagnostics record stage timings and a fixed reason without storing the request or generated code. If publication is uncertain, check GitHub before retrying.
 
 A separate troubleshooting worker handles one question at a time. It has up to ten minutes per answer once generation starts. If it times out, the bot returns a local summary and records `support_timeout`.
+
+### How revisions work
+
+The same Pi configuration enables review polling. No inbound webhook or organization directory access is needed. Slaccbot accepts only submitted `CHANGES_REQUESTED` reviews that GitHub identifies as [organization member reviews](https://docs.github.com/en/graphql/reference/issues#commentauthorassociation) (`MEMBER`). It checks open PRs by `robot-assistant` from its generated `bleau/` branches in this repository targeting `main`, including existing drafts. It reads [inline comments belonging to the review](https://docs.github.com/en/rest/pulls/reviews#list-comments-for-a-pull-request-review) from that reviewer alone. Combined feedback is limited to 32,000 bytes of JSON.
+
+Revisions use the same editable paths and validation as new drafts. Slaccbot rechecks the review, membership designation, PR and branch protections before publishing. If someone edits or dismisses a pending review, the bot discards work based on the old feedback. A [conditional commit](https://docs.github.com/en/graphql/reference/commits#createcommitonbranch) requires the reviewed commit to still be the branch tip. Pi cannot approve, merge or push to `main`.
+
+SQLite retains completed review IDs across restarts to prevent duplicate work. The status command reports `review_poll` health on startup, hourly and on failures, plus a `revision` outcome for each attempt. If Pi returns no usable edits or publication fails, check the PR and submit a fresh review to retry. The bot stores no review text.
 
 ### Optional direct pushes from the trusted host
 

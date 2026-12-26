@@ -28,6 +28,7 @@ class State:
             );
             CREATE TABLE IF NOT EXISTS requests (member TEXT, created INTEGER);
             CREATE TABLE IF NOT EXISTS questions (member TEXT, created INTEGER);
+            CREATE TABLE IF NOT EXISTS processed_reviews (id INTEGER PRIMARY KEY);
         """)
         self.history = History(self.db, self.lock)
         self.threads = SupportThreads(self.db, self.lock)
@@ -63,6 +64,23 @@ class State:
                     "INSERT OR IGNORE INTO events VALUES (?,?)", (event_id, now)
                 ).rowcount
                 == 1
+            )
+
+    def review_processed(self, review_id):
+        with self.lock:
+            return (
+                self.db.execute(
+                    "SELECT 1 FROM processed_reviews WHERE id=?", (review_id,)
+                ).fetchone()
+                is not None
+            )
+
+    def finish_reviews(self, review_ids):
+        # Reviews remain visible indefinitely. Retain IDs only, never their text.
+        with self.lock, self.db:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO processed_reviews VALUES (?)",
+                [(key,) for key in review_ids],
             )
 
     def admit(self, user, *, question=False):
