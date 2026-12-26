@@ -4,11 +4,11 @@ import unittest
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from bleau.bot import Bot
 from bleau.channels import MODIFICATIONS
-from bleau.replies import HINT, THREAD_HINT
+from bleau.replies import HINT, THREAD_HINT, TV_HINT
 from bleau.services import MediaFailure, VideoStream
 from bleau.state import State
 
@@ -75,12 +75,16 @@ class BotTest(BotFixture):
         self.client.chat_postMessage.assert_called_once_with(
             channel="C",
             thread_ts="root",
-            text=f"<https://xnotme.com/slug/status/4?a=1&amp;b=2>\n{HINT}\n{THREAD_HINT}",
+            text=f"<https://xnotme.com/slug/status/4?a=1&amp;b=2>\n{HINT}\n{THREAD_HINT}\n{TV_HINT}",
             unfurl_links=False,
             unfurl_media=False,
         )
-        self.client.reactions_add.assert_called_once_with(
-            channel="C", timestamp="reply", name="thread"
+        self.assertEqual(
+            self.client.reactions_add.call_args_list,
+            [
+                call(channel="C", timestamp="reply", name="thread"),
+                call(channel="C", timestamp="reply", name="tv"),
+            ],
         )
         self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
 

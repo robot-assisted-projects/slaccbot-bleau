@@ -121,6 +121,8 @@ class Bot:
         if kind == "reaction_added":
             if event.get("reaction") == "thread":
                 self.request_twitter_thread(event)
+            elif event.get("reaction") == "tv":
+                self.request_twitter_tv(event)
             elif event.get("reaction") == "x":
                 self.quick.submit(self.replies.delete, event)
             return
@@ -195,6 +197,34 @@ class Bot:
                 self.replies.twitter_thread, context, ts, post_id, trace
             ):
                 self.state.release_twitter(channel, ts)
+                trace.step("rejected", "failed", "queue_full")
+
+    def request_twitter_tv(self, event):
+        item = event.get("item") or {}
+        channel, ts = item.get("channel"), item.get("ts")
+        user = event.get("user")
+        config = self.settings["twitter"]
+        if (
+            item.get("type") != "message"
+            or not channel
+            or not ts
+            or event.get("item_user", self.bot_id) != self.bot_id
+            or not user
+            or user == self.bot_id
+            or event.get("bot_id")
+            or event.get("app_id")
+            or channel in config["channels"]
+            or user in config["users"]
+        ):
+            return
+        if source := self.state.claim_twitter_tv(channel, ts):
+            context, post_id = source
+            trace = self.state.history.start(context, "twitter_tv", "x.com")
+            trace.step("queued")
+            if not self.media.submit(
+                self.replies.twitter_tv, context, ts, post_id, trace
+            ):
+                self.state.release_twitter_tv(channel, ts)
                 trace.step("rejected", "failed", "queue_full")
 
     def deliver(self, context, decision, trace):
@@ -333,7 +363,7 @@ class Bot:
     def request_change(self, context, user, request):
         channel, thread = context.channel, context.thread
         if not request or len(request) > 3000:
-            msg = "Mention me with a change request of 1–3,000 characters. Keep secrets out of public PRs."
+            msg = "Mention me with a change request of 1\u20133,000 characters. Keep secrets out of public PRs."
         elif not self.github:
             msg = "Drafting is offline until GitHub and Pi are configured."
         elif not self.state.admit(user):
@@ -342,7 +372,7 @@ class Bot:
             trace = self.state.history.start(context, "proposal")
             trace.step("queued")
             if self.proposals.submit(self.draft, channel, thread, request, trace):
-                msg = "I’ll ask Pi for a draft PR. Proposed code will be public on GitHub."
+                msg = "I\u2019ll ask Pi for a draft PR. Proposed code will be public on GitHub."
             else:
                 trace.step("rejected", "failed", "queue_full")
                 msg = "The drafting queue is full. Please try again later."

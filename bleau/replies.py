@@ -4,14 +4,15 @@ import time
 
 from slack_sdk.errors import SlackApiError
 
-from . import fxtwitter, twitter_messages
-from .services import fetch_video
-from .uploads import upload
+from . import fxtwitter, twitter_messages, twitter_videos
+from .services import MediaFailure, fetch_video
+from .uploads import UploadFailed, upload
 
 # Reserve two of Slack's 50 blocks for the post text and deletion hint.
 PHOTOS_PER_PAGE = 48
 HINT = "react with ❌ to delete this reply"
 THREAD_HINT = "react with :thread: to post the Twitter thread to this Slack thread"
+TV_HINT = "react with :tv: to download videos from this Twitter thread"
 
 
 def post(client, channel, text, thread=None, *, blocks=None):
@@ -36,17 +37,23 @@ class Replies:
         safe = url.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         text = f"<{safe}>\n{HINT}"
         if post_id:
-            text += f"\n{THREAD_HINT}"
+            text += f"\n{THREAD_HINT}\n{TV_HINT}"
         channel = context.channel
         reply = post(self.client, channel, text, context.thread)
         ts = reply["ts"]
         self.state.save(channel, ts, twitter=(context, post_id) if post_id else None)
         if post_id:
-            try:
-                self.client.reactions_add(channel=channel, timestamp=ts, name="thread")
-            except Exception:
-                # The link is already live and members can still react manually.
-                trace.step("reaction_failed")
+            for name, stage in (
+                ("thread", "reaction_failed"),
+                ("tv", "tv_reaction_failed"),
+            ):
+                try:
+                    self.client.reactions_add(
+                        channel=channel, timestamp=ts, name=name
+                    )
+                except Exception:
+                    # The link is already live and members can still react manually.
+                    trace.step(stage)
         return ts
 
     def threads_post(self, context, embed, trace):
@@ -108,7 +115,7 @@ class Replies:
             if not posts:
                 if self.state.lookup(channel, source_ts):
                     text = (
-                        "I couldn’t retrieve this Twitter thread. Try removing and "
+                        "I couldn\u2019t retrieve this Twitter thread. Try removing and "
                         "adding 🧵 again later, or use the xnotme link above."
                     )
                     reply = post(self.client, channel, f"{text}\n{HINT}", thread)
@@ -135,6 +142,103 @@ class Replies:
             raise
         finally:
             self.state.release_twitter(channel, source_ts)
+
+    def twitter_tv(self, context, source_ts, post_id, trace):
+        channel, thread = context.channel, context.thread
+        first = None
+        try:
+            if not self.state.lookup(channel, source_ts):
+                trace.step("stopped", "skipped", "source_deleted")
+                return
+            trace.step("fetching_thread")
+            posts = fxtwitter.read(post_id)
+            if not posts:
+                if self.state.lookup(channel, source_ts):
+                    text = (
+                        "I couldn\u2019t retrieve this Twitter thread. Try removing and "
+                        "adding 📺 again later, or use the xnotme link above."
+                    )
+                    reply = post(self.client, channel, f"{text}\n{HINT}", thread)
+                    self.state.save(channel, reply["ts"])
+                trace.step("stopped", "failed", "thread_unavailable")
+                return
+            videos = twitter_videos.urls(posts)
+            trace.metrics.update(
+                videos_requested=len(videos),
+                videos_uploaded=0,
+            )
+            if not videos:
+                if not self.state.lookup(channel, source_ts):
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
+                reply = post(
+                    self.client,
+                    channel,
+                    "I didn't find any downloadable videos in this Twitter thread.\n"
+                    + HINT,
+                    thread,
+                )
+                self.state.save(channel, reply["ts"])
+                self.state.consume_twitter_tv(channel, source_ts)
+                trace.step("stopped", "skipped", "no_videos")
+                return
+            trace.step("posting")
+            uploaded = 0
+            for index, url in enumerate(videos, 1):
+                if not self.state.lookup(channel, source_ts):
+                    trace.step("stopped", "skipped", "source_deleted")
+                    return
+                child = self.state.history.start(
+                    context, "twitter_video", "video.twimg.com"
+                )
+                child.metrics["video_index"] = index
+                try:
+                    file_id = self.video(channel, thread, url, child)
+                except UploadFailed as exc:
+                    child.metrics["failed_stage"] = child.stage
+                    child.step("stopped", "failed", str(exc))
+                except MediaFailure as exc:
+                    outcome = (
+                        "skipped"
+                        if exc.reason in {"no_output", "no_video", "too_large"}
+                        else "failed"
+                    )
+                    child.step("stopped", outcome, exc.reason)
+                except Exception:
+                    reason = {
+                        "downloading": "media_worker_failed",
+                        "shared": "reply_tracking_failed",
+                    }.get(child.stage, "listener_failed")
+                    child.step("stopped", "failed", reason)
+                else:
+                    child.step("posted", "success", reply_id=file_id)
+                    uploaded += 1
+                    trace.metrics["videos_uploaded"] = uploaded
+                    trace.progress()
+                    first = first or file_id
+                    self.state.consume_twitter_tv(channel, source_ts)
+            missing = len(videos) - uploaded
+            if missing:
+                if len(videos) == 1:
+                    notice = "I couldn't upload the Twitter thread video."
+                else:
+                    notice = (
+                        f"I couldn't upload {missing} of {len(videos)} "
+                        "Twitter thread videos."
+                    )
+                if self.state.lookup(channel, source_ts):
+                    reply = post(self.client, channel, f"{notice}\n{HINT}", thread)
+                    self.state.save(channel, reply["ts"])
+                trace.step("incomplete", "failed", "partial_media", reply_id=first)
+            else:
+                trace.step("posted", "success", reply_id=first)
+        except Exception:
+            trace.step(
+                "stopped", "failed", "reply_failed" if not first else "partial_media"
+            )
+            raise
+        finally:
+            self.state.release_twitter_tv(channel, source_ts)
 
     def _post_thread_page(self, channel, thread, text, blocks):
         try:

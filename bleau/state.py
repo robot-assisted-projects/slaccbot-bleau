@@ -12,7 +12,11 @@ class State:
     def __init__(self, path):
         self.lock = threading.Lock()
         self.expanding = set()
+        self.expanding_tv = set()
         self.db = sqlite3.connect(path, check_same_thread=False)
+        new_tv_table = not self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='twitter_tv_links'"
+        ).fetchone()
         self.db.executescript("""
             PRAGMA secure_delete=ON;
             PRAGMA foreign_keys=ON;
@@ -26,9 +30,20 @@ class State:
                 PRIMARY KEY(channel,ts),
                 FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS twitter_tv_links (
+                channel TEXT, ts TEXT, thread TEXT, public INTEGER, post_id TEXT,
+                PRIMARY KEY(channel,ts),
+                FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS requests (member TEXT, created INTEGER);
             CREATE TABLE IF NOT EXISTS questions (member TEXT, created INTEGER);
         """)
+        if new_tv_table:
+            with self.lock, self.db:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO twitter_tv_links "
+                    "SELECT channel, ts, thread, public, post_id FROM twitter_links"
+                )
         self.history = History(self.db, self.lock)
         self.threads = SupportThreads(self.db, self.lock)
         self.purge()
@@ -88,9 +103,12 @@ class State:
             )
             if twitter:
                 context, post_id = twitter
+                values = (channel, ts, context.thread, context.public, post_id)
                 self.db.execute(
-                    "INSERT OR IGNORE INTO twitter_links VALUES (?,?,?,?,?)",
-                    (channel, ts, context.thread, context.public, post_id),
+                    "INSERT OR IGNORE INTO twitter_links VALUES (?,?,?,?,?)", values
+                )
+                self.db.execute(
+                    "INSERT OR IGNORE INTO twitter_tv_links VALUES (?,?,?,?,?)", values
                 )
             if expanded_from:
                 # Consume the action with the first page, even if the bot
@@ -116,6 +134,31 @@ class State:
     def release_twitter(self, channel, ts):
         with self.lock:
             self.expanding.discard((channel, ts))
+
+    def consume_twitter_tv(self, channel, ts):
+        with self.lock, self.db:
+            self.db.execute(
+                "DELETE FROM twitter_tv_links WHERE channel=? AND ts=?",
+                (channel, ts),
+            )
+
+    def claim_twitter_tv(self, channel, ts):
+        """Only one queued or running video expansion per bot reply."""
+        with self.lock:
+            if (channel, ts) in self.expanding_tv:
+                return None
+            row = self.db.execute(
+                "SELECT thread,public,post_id FROM twitter_tv_links "
+                "WHERE channel=? AND ts=?",
+                (channel, ts),
+            ).fetchone()
+            if row:
+                self.expanding_tv.add((channel, ts))
+                return Context(channel, row[0], bool(row[1])), row[2]
+
+    def release_twitter_tv(self, channel, ts):
+        with self.lock:
+            self.expanding_tv.discard((channel, ts))
 
     def lookup(self, channel=None, ts=None, file=None):
         with self.lock:
