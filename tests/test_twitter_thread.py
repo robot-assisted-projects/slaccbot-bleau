@@ -1,13 +1,13 @@
 import json
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from slack_sdk.errors import SlackApiError
 from slack_sdk.models.blocks import Block
 
 from bleau import fxtwitter, twitter_messages
 from bleau.diagnostics import Context
-from bleau.replies import HINT, THREAD_HINT, TV_HINT
+from bleau.replies import HINT
 from bleau.state import State
 from tests.test_bot import BotFixture
 
@@ -49,47 +49,36 @@ class TwitterThreadTest(BotFixture):
     def react(self, key="clicked", reaction="thread", item=ITEM, **extra):
         self.send("", key, type="reaction_added", item=item, reaction=reaction, **extra)
 
-    def test_seed_and_click_only_once_in_original_thread(self):
+    def legacy_link(self):
+        self.state.save("C", "reply", twitter=(Context("C", "parent", True), "102"))
+
+    def test_automatic_once_in_original_thread(self):
         self.send(LINK, thread_ts="original")
-        link = self.client.chat_postMessage.call_args.kwargs["text"]
-        self.assertIn(HINT, link)
-        self.assertIn(":thread: to post the Twitter thread to this Slack thread", link)
-        self.assertIn(TV_HINT, link)
-        self.assertEqual(
-            self.client.reactions_add.call_args_list,
-            [
-                call(channel="C", timestamp="reply", name="thread"),
-                call(channel="C", timestamp="reply", name="tv"),
-            ],
-        )
-        self.react("seed", user="BOT", item_user="BOT")
-        self.connect.assert_not_called()
-        self.client.chat_postMessage.return_value = {"ts": "expanded"}
+        self.send(LINK, thread_ts="original")
         self.react(user="member", item_user="BOT")
-        self.react(user="member", item_user="BOT")  # Retry of the same event.
         self.react("other", user="another")
-        self.react("nested", item=ITEM | {"ts": "expanded"})
+        self.react("videos", reaction="tv")
         self.connect.assert_called_once_with("api.fxtwitter.com", timeout=6)
         self.http.request.assert_called_once_with(
             "GET", "/2/thread/102", headers=fxtwitter.HEADERS
         )
         self.http.close.assert_called_once()
-        self.assertEqual(self.client.chat_postMessage.call_count, 2)
-        self.assertEqual(self.client.reactions_add.call_count, 2)
+        self.client.chat_postMessage.assert_called_once()
+        self.client.reactions_add.assert_not_called()
         post = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual((post["channel"], post["thread_ts"]), ("C", "original"))
         self.assertFalse(post["unfurl_media"] or post["unfurl_links"])
         self.assertIn("@example", post["text"])
         self.assertIn(HINT, post["text"])
-        self.assertNotIn(THREAD_HINT, post["text"])
+        self.assertNotIn("xnotme", str(post))
+        self.assertNotIn("secret", str(post))
         self.assertIn("Body 102", str(post["blocks"]))
-        self.assertEqual(self.state.lookup("C", "expanded"), ("C", "expanded", None))
-        self.react("delete", "x", ITEM | {"ts": "expanded"})
-        self.client.chat_delete.assert_called_once_with(channel="C", ts="expanded")
-        self.assertIsNotNone(self.state.lookup("C", "reply"))
-        self.assertIsNone(self.state.claim_twitter("C", "reply"))
+        self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
+        self.react("delete", "x")
+        self.client.chat_delete.assert_called_once_with(channel="C", ts="reply")
+        self.assertIsNone(self.state.lookup("C", "reply"))
 
-    def test_only_recorded_post_links_get_reactions(self):
+    def test_only_post_links_unroll_and_exclusions_apply(self):
         for i, url in enumerate(
             [
                 "https://x.com/profile",
@@ -100,15 +89,21 @@ class TwitterThreadTest(BotFixture):
             ]
         ):
             self.send(url, str(i))
-            self.assertNotIn(
-                THREAD_HINT, self.client.chat_postMessage.call_args.kwargs["text"]
-            )
-        self.client.reactions_add.assert_not_called()
-        self.react("profile")
+            self.assertNotIn("blocks", self.client.chat_postMessage.call_args.kwargs)
+        self.settings["twitter"]["users"] = ["blocked"]
+        self.settings["twitter"]["channels"] = ["D"]
+        self.send(LINK, "blocked", user="blocked")
+        self.send(LINK, "blocked-channel", channel="D")
+        self.connect.assert_not_called()
         self.send(
             "https://mobile.twitter.com/i/web/status/102/photo/1?token=secret", "valid"
         )
-        self.assertEqual(self.client.reactions_add.call_count, 2)
+        self.connect.assert_called_once()
+        self.client.reactions_add.assert_not_called()
+
+    def test_legacy_reactions_require_recorded_link_and_eligible_member(self):
+        self.legacy_link()
+        self.react("seed", user="BOT")
         self.react("file", item={"type": "file", "file": "F"})
         self.react("other-channel", item=ITEM | {"channel": "D"})
         self.react("unrecorded", item=ITEM | {"ts": "other"})
@@ -146,17 +141,16 @@ class TwitterThreadTest(BotFixture):
             ],
         )
         self.send(LINK, channel_type="group")
-        self.client.chat_postMessage.return_value = {"ts": "result"}
-        self.react()
+
         msg = self.client.chat_postMessage.call_args.kwargs
         blocks = msg["blocks"]
         self.assertEqual(
             [
                 b["text"]["text"]
                 for b in blocks
-                if b.get("text", {}).get("type") == "plain_text"
+                if b["type"] == "section" and b["text"]["type"] == "plain_text"
             ],
-            ["1/3  Body 101", f"2/3  {text}", "3/3  Body 103"],
+            ["Body 101", text, "Body 103"],
         )
         self.assertEqual(
             [b for b in blocks if b["type"] == "image"],
@@ -166,9 +160,7 @@ class TwitterThreadTest(BotFixture):
         self.assertNotIn("<!channel>", msg["text"])
         self.assertFalse(self.state.history.workspace(["C"])["groups"])
         recent = self.state.history.local("C", "parent")["recent"][0]
-        self.assertEqual(
-            (recent["feature"], recent["outcome"]), ("twitter_thread", "success")
-        )
+        self.assertEqual((recent["feature"], recent["outcome"]), ("twitter", "success"))
         for value in ("secret", "Body 101", "example", "https://", "<!channel>"):
             self.assertNotIn(value, " ".join(self.state.db.iterdump()))
 
@@ -184,22 +176,24 @@ class TwitterThreadTest(BotFixture):
             response(original),
         ]
         self.send(LINK, thread_ts="root")
-        self.react()
         msg = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual(msg["thread_ts"], "root")
         self.assertIn("4 posts", msg["text"])
         self.assertNotIn("<!channel>", msg["text"])
         blocks = msg["blocks"]
-        self.assertIn("example/status/100|@example", blocks[1]["text"]["text"])
-        self.assertEqual(blocks[2]["text"]["text"], "Body 100")
-        self.assertIn("user7/status/101|@user7", blocks[3]["text"]["text"])
-        self.assertEqual(
-            blocks[4]["text"], {"type": "plain_text", "text": "Context <!channel>"}
+        self.assertEqual(blocks[0]["type"], "header")
+        self.assertEqual(sum(b["type"] == "divider" for b in blocks), 3)
+        self.assertIn("example/status/100|@example", str(blocks[1]))
+        self.assertIn("user7/status/101|@user7", str(blocks))
+        self.assertIn(
+            "Replying to <https://x.com/user7/status/101|@user7>", str(blocks)
         )
-        self.assertEqual(blocks[5]["image_url"], PHOTO)
-        self.assertIn("Shared post", blocks[6]["text"]["text"])
-        self.assertEqual(blocks[7]["text"]["text"], "Body 102")
-        self.assertEqual(blocks[9]["text"]["text"], "Body 103")
+        self.assertEqual(str(blocks).count("Shared post"), 1)
+        self.assertIn(PHOTO, str(blocks))
+        self.assertEqual(
+            [b["text"]["text"] for b in blocks if b["type"] == "section"],
+            ["Body 100", "Context <!channel>", "Body 102", "Body 103"],
+        )
         self.assertNotIn("Body 104", str(blocks))
         for block in Block.parse_all(blocks):
             block.validate_json()
@@ -219,19 +213,18 @@ class TwitterThreadTest(BotFixture):
             ),
         ]
         self.send(LINK)
-        self.react()
         self.assertEqual(
             [c.args[1] for c in self.http.request.call_args_list],
             ["/2/thread/102", "/2/thread/99"],
         )
         msg = self.client.chat_postMessage.call_args.kwargs
         self.assertIn("example/status/102|View on X", msg["text"])
-        self.assertIn("Reply to post 2", str(msg["blocks"]))
+        self.assertIn("Post 2", str(msg["blocks"]))
         self.assertEqual(
             [
                 b["text"]["text"]
                 for b in msg["blocks"]
-                if b.get("text", {}).get("type") == "plain_text"
+                if b["type"] == "section" and b["text"]["type"] == "plain_text"
             ],
             ["Body 98", "Body 99", "Body 100", "Body 102", "Body 103"],
         )
@@ -251,7 +244,8 @@ class TwitterThreadTest(BotFixture):
             self.http.getresponse.side_effect = [response(tweet(102, 101)), result]
             posts = fxtwitter.read("102")
             self.assertEqual(posts, [tweet(102, 101)])
-            text, blocks = next(twitter_messages.messages(posts, "102", HINT))
+            page = next(twitter_messages.messages(posts, "102", HINT))
+            text, blocks = page.text, page.blocks
             self.assertIn("earlier posts were unavailable", text)
             self.assertIn("Body 102", str(blocks))
 
@@ -275,16 +269,17 @@ class TwitterThreadTest(BotFixture):
         posts = [tweet(i, i - 1, author=str(i)) for i in range(1, 105)]
         pages = list(twitter_messages.messages(posts, "104", HINT))
         self.assertEqual(len(pages), twitter_messages.MAX_MESSAGES)
-        self.assertIn("too long", pages[-1][0])
-        self.assertIn("Shared post", pages[-1][1][-3]["text"]["text"])
-        self.assertEqual(pages[-1][1][-2]["text"]["text"], "Body 104")
-        for _, blocks in pages:
-            self.assertLessEqual(len(blocks), 50)
-            self.assertEqual(blocks[1]["text"]["type"], "mrkdwn")
-            self.assertEqual(blocks[-2]["text"]["type"], "plain_text")
+        self.assertIn("too long", pages[-1].text)
+        self.assertIn("Shared post", str(pages[-1].blocks))
+        self.assertEqual(pages[-1].blocks[-3]["text"]["text"], "Body 104")
+        for page in pages:
+            self.assertLessEqual(len(page.blocks), 50)
+            self.assertEqual(page.blocks[1]["type"], "context")
+            self.assertEqual(page.blocks[-1]["type"], "actions")
+            self.assertEqual(page.blocks[-3]["text"]["type"], "plain_text")
 
     def test_preview_queue_full_and_simultaneous_clicks(self):
-        self.send(LINK)
+        self.legacy_link()
         self.bot.previews = Mock()
         self.bot.previews.submit.return_value = False
         self.react("rejected")
@@ -303,11 +298,11 @@ class TwitterThreadTest(BotFixture):
         self.connect.assert_called_once()
 
     def test_delete_before_and_during_fetch(self):
-        self.send(LINK)
+        self.legacy_link()
         self.react("remove", "x")
         self.react("after")
         self.connect.assert_not_called()
-        self.send(LINK, "again")
+        self.legacy_link()
 
         def delete():
             self.react("during", "x")
@@ -315,31 +310,26 @@ class TwitterThreadTest(BotFixture):
 
         self.http.getresponse.side_effect = delete
         self.react()
-        self.assertEqual(self.client.chat_postMessage.call_count, 2)
+        self.client.chat_postMessage.assert_not_called()
         self.assertIsNone(self.state.claim_twitter("C", "reply"))
 
-    def test_manual_reaction_after_seed_failure_and_retry_after_timeout(self):
-        self.client.reactions_add.side_effect = RuntimeError("token")
-        self.send(LINK)
-        self.assertIn(
-            "reaction_failed", self.state.history.local("C")["recent"][0]["steps_ms"]
-        )
+    def test_unavailable_then_retry_button_replaces_notice(self):
         self.http.getresponse.side_effect = [
             TimeoutError("private"),
             response(tweet(102)),
         ]
-        self.client.chat_postMessage.side_effect = [
-            {"ts": "failure"},
-            {"ts": "success"},
-        ]
-        self.react()
+        self.send(LINK)
         failure = self.client.chat_postMessage.call_args.kwargs
         self.assertIn("xnotme", failure["text"])
-        self.assertIn(HINT, failure["text"])
+        self.assertIn("Retry thread", str(failure["blocks"]))
         self.assertEqual(failure["thread_ts"], "parent")
-        self.assertIsNotNone(self.state.lookup("C", "failure"))
-        self.react("retry")
-        self.assertIsNotNone(self.state.lookup("C", "success"))
+        self.client.chat_update.return_value = {"ts": "reply"}
+        self.click(twitter_messages.RETRY_THREAD)
+        self.click(twitter_messages.RETRY_THREAD, event_id="again")
+        self.client.chat_update.assert_called_once()
+        self.assertIn(
+            "Body 102", str(self.client.chat_update.call_args.kwargs["blocks"])
+        )
         self.assertEqual(self.http.request.call_count, 2)
         self.assertNotIn("private", " ".join(self.state.db.iterdump()))
 
@@ -402,18 +392,18 @@ class TwitterThreadTest(BotFixture):
         self.assertEqual(self.connect.call_count, 9)
 
     def test_long_thread_paged_and_every_page_deletable(self):
-        self.send(LINK)
-        posts = [tweet(i, i - 1 if i > 102 else None) for i in range(102, 163)]
+        posts = [tweet(i, i - 1 if i > 102 else None) for i in range(102, 143)]
         self.http.getresponse.side_effect = [
             response(posts[0], posts),
             response(posts[-1], posts),
         ]
-        self.client.chat_postMessage.side_effect = [{"ts": "one"}, {"ts": "two"}]
-        self.react()
-        self.assertEqual(self.client.chat_postMessage.call_count, 3)
-        self.sleep.assert_called_once_with(1)
+        ids = ["one", "two", "three", "four"]
+        self.client.chat_postMessage.side_effect = [{"ts": name} for name in ids]
+        self.send(LINK)
+        self.assertEqual(self.client.chat_postMessage.call_count, 4)
+        self.assertEqual(self.sleep.call_count, 3)
         for page, ts in zip(
-            self.client.chat_postMessage.call_args_list[1:], ["one", "two"], strict=True
+            self.client.chat_postMessage.call_args_list, ids, strict=True
         ):
             self.assertLessEqual(len(page.kwargs["blocks"]), 50)
             self.assertEqual(page.kwargs["thread_ts"], "parent")
@@ -422,18 +412,25 @@ class TwitterThreadTest(BotFixture):
             for block in Block.parse_all(page.kwargs["blocks"]):
                 block.validate_json()
 
+    def test_single_long_post_has_one_byline_and_no_divider(self):
+        body = "a" * 10000
+        (page,) = twitter_messages.messages([tweet(102, text=body)], "102", HINT)
+        self.assertNotIn("divider", [b["type"] for b in page.blocks])
+        self.assertEqual(str(page.blocks).count("@example"), 1)
+        sections = [b["text"]["text"] for b in page.blocks if b["type"] == "section"]
+        self.assertEqual("".join(sections), body)
+
     def test_very_long_post_has_bounded_slack_messages(self):
         pages = list(
             twitter_messages.messages([tweet(102, text="a" * 90000)], "102", HINT)
         )
         self.assertEqual(len(pages), twitter_messages.MAX_MESSAGES)
-        self.assertIn("too long", pages[-1][0])
-        for _, blocks in pages:
-            for block in blocks:
+        self.assertIn("too long", pages[-1].text)
+        for page in pages:
+            for block in page.blocks:
                 self.assertLessEqual(len(block.get("text", {}).get("text", "")), 3000)
 
     def test_second_page_failure_does_not_repost_first(self):
-        self.send(LINK)
         self.http.getresponse.return_value = response(tweet(102, text="a" * 13000))
 
         def fail_second_page(**kwargs):
@@ -446,7 +443,7 @@ class TwitterThreadTest(BotFixture):
 
         self.client.chat_postMessage.side_effect = fail_second_page
         with self.assertRaises(TimeoutError):
-            self.react()
+            self.send(LINK)
         self.react("later")
         self.connect.assert_called_once()
         self.assertEqual(
@@ -458,7 +455,6 @@ class TwitterThreadTest(BotFixture):
         anchor["media"] = {"videos": [{"url": "https://other.test/file.mp4"}]}
         self.http.getresponse.return_value = response(anchor)
         self.send("https://x.com/i/status/102/video/1")
-        self.react()
         msg = self.client.chat_postMessage.call_args.kwargs
         self.assertIn("https://x.com/i/status/102|View video on X", str(msg["blocks"]))
         self.assertNotIn("other.test", str(msg))
@@ -467,18 +463,96 @@ class TwitterThreadTest(BotFixture):
         anchor = tweet(102)
         anchor["media"] = {"photos": [{"url": PHOTO}]}
         self.http.getresponse.return_value = response(anchor)
-        self.send(LINK)
         self.client.chat_postMessage.side_effect = [
             SlackApiError("missing image", {"error": "invalid_blocks"}),
             {"ts": "text"},
         ]
-        self.react()
-        self.assertNotIn(PHOTO, str(self.client.chat_postMessage.call_args))
+        self.send(LINK)
+        self.assertNotIn("image_url", str(self.client.chat_postMessage.call_args))
         self.assertIn("Body 102", str(self.client.chat_postMessage.call_args))
+        self.client.reactions_add.assert_not_called()
+
+    def test_profile_picture_local_time_and_safe_display_name(self):
+        avatar = "https://pbs.twimg.com/profile_images/17/A-b_200x200.jpg"
+        anchor = tweet(102, 101)
+        anchor["created_timestamp"] = 1798235976
+        anchor["author"].update(name="Name <!channel> & <@U123>", avatar_url=avatar)
+        self.http.getresponse.return_value = response(anchor, [tweet(101), anchor])
+        self.send(LINK)
+        msg = self.client.chat_postMessage.call_args.kwargs
+        blocks = msg["blocks"]
+        self.assertEqual(sum(b["type"] == "divider" for b in blocks), 1)
+        byline = next(b for b in blocks if avatar in str(b))
+        self.assertEqual(byline["elements"][0]["image_url"], avatar)
         self.assertEqual(
-            self.client.reactions_add.call_args_list,
-            [
-                call(channel="C", timestamp="reply", name="thread"),
-                call(channel="C", timestamp="reply", name="tv"),
-            ],
+            byline["elements"][1],
+            {"type": "plain_text", "text": anchor["author"]["name"]},
         )
+        self.assertIn("<!date^1798235976^{date_short_pretty} at {time}^", str(byline))
+        self.assertIn("Dec 25, 2026 21:59 UTC", str(byline))
+        self.assertNotIn("<!channel>", msg["text"])
+        self.assertIn(
+            "Replying to <https://x.com/example/status/101|@example>", str(blocks)
+        )
+        self.assertEqual(
+            [e["action_id"] for e in blocks[-1]["elements"]],
+            ["twitter_open", "twitter_delete"],
+        )
+        self.assertEqual(
+            blocks[-1]["elements"][0]["url"], "https://x.com/example/status/102"
+        )
+        for block in Block.parse_all(blocks):
+            block.to_dict()
+
+    def test_avatar_rejected_by_slack_preserves_photos(self):
+        anchor = tweet(102)
+        anchor["author"]["avatar_url"] = (
+            "https://pbs.twimg.com/profile_images/42/user.jpg"
+        )
+        anchor["media"] = {"photos": [{"url": PHOTO}]}
+        self.http.getresponse.return_value = response(anchor)
+        self.client.chat_postMessage.side_effect = [
+            SlackApiError("bad avatar", {"error": "invalid_blocks"}),
+            {"ts": "reply"},
+        ]
+        self.send(LINK)
+        blocks = self.client.chat_postMessage.call_args.kwargs["blocks"]
+        self.assertNotIn("profile_images", str(blocks))
+        self.assertIn(PHOTO, str(blocks))
+        self.assertIn("Body 102", str(blocks))
+
+    def test_invalid_profile_and_reply_metadata_are_ignored(self):
+        anchor = tweet(102, 101)
+        anchor["author"]["avatar_url"] = (
+            "https://pbs.twimg.com.evil.test/profile_images/42/p.jpg"
+        )
+        anchor["created_timestamp"] = "<!channel>"
+        anchor["replying_to"]["screen_name"] = "bad|<!here>"
+        page = next(twitter_messages.messages([anchor], "102", HINT))
+        for value in ("evil.test", "<!channel>", "<!here>"):
+            self.assertNotIn(value, str(page))
+
+    def test_buttons_require_our_workspace_message_author_and_recorded_reply(self):
+        self.send(LINK)
+        delete = twitter_messages.DELETE
+        self.click(delete, team={"id": "stranger"})
+        self.click(delete, message={"ts": "reply", "user": "other"})
+        self.click(delete, channel={"id": "elsewhere"})
+        self.click(delete, message={"ts": "different", "user": "BOT"})
+        self.click(delete, ts="unrecorded")
+        self.click(delete, user={"id": "BOT"})
+        self.click(twitter_messages.OPEN, event_id="open")
+        self.click("other-action", event_id="unsupported")
+        self.client.chat_delete.assert_not_called()
+        self.click(delete)
+        self.click(delete)
+        self.client.chat_delete.assert_called_once_with(channel="C", ts="reply")
+        self.assertIsNone(self.state.lookup("C", "reply"))
+
+    def test_socket_mode_interactivity_is_enabled(self):
+        from pathlib import Path
+
+        settings = json.loads(Path("slack-manifest.json").read_text())["settings"]
+        self.assertTrue(settings["socket_mode_enabled"])
+        self.assertTrue(settings["interactivity"]["is_enabled"])
+        self.assertNotIn("request_url", settings["interactivity"])

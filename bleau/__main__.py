@@ -43,6 +43,7 @@ def main():
         team,
         auth["user_id"],
         github,
+        slack_bot_id=auth.get("bot_id"),
         modifications_id=os.getenv("MODIFICATIONS_CHANNEL_ID", ""),
         troubleshooting_id=os.getenv("TROUBLESHOOTING_CHANNEL_ID", ""),
         support_pi=os.getenv("SUPPORT_PI") == "1",
@@ -56,12 +57,14 @@ def main():
             connection.send_socket_mode_response(
                 SocketModeResponse(envelope_id=request.envelope_id)
             )
-            if request.type == "events_api":
-                try:
+            try:
+                if request.type == "events_api":
                     bot.handle(request.payload)
-                except Exception:
-                    state.history.service("event_dispatch", "failed")
-                    raise
+                elif request.type == "interactive":
+                    bot.handle_action(request.payload, request.envelope_id)
+            except Exception:
+                state.history.service("event_dispatch", "failed")
+                raise
 
     socket.socket_mode_request_listeners.append(receive)
     activity.connected(False)

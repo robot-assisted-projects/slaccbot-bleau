@@ -4,11 +4,11 @@ import unittest
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import ANY, Mock, patch
 
 from bleau.bot import Bot
 from bleau.channels import MODIFICATIONS
-from bleau.replies import HINT, THREAD_HINT, TV_HINT
+from bleau.replies import HINT
 from bleau.services import MediaFailure, VideoStream
 from bleau.state import State
 
@@ -25,6 +25,10 @@ class Synchronous:
 
 class BotFixture(unittest.TestCase):
     def setUp(self):
+        # Offline by default. Thread tests install their own HTTP fixtures.
+        self.enterContext(
+            patch("bleau.fxtwitter.HTTPSConnection", side_effect=TimeoutError)
+        )
         self.client = Mock()
         self.client.chat_postMessage.return_value = {"ts": "reply"}
         self.client.conversations_info.return_value = {
@@ -53,6 +57,18 @@ class BotFixture(unittest.TestCase):
         self.bot.previews = Synchronous()
         self.bot.support.queue = Synchronous()
 
+    def click(self, action, ts="reply", event_id="click", **changes):
+        payload = dict(
+            type="block_actions",
+            team={"id": "team"},
+            user={"id": "member"},
+            channel={"id": "C"},
+            container={"type": "message", "channel_id": "C", "message_ts": ts},
+            message={"ts": ts, "user": "BOT"},
+            actions=[{"type": "button", "action_id": action}],
+        )
+        self.bot.handle_action(payload | changes, event_id)
+
     def send(self, text, event_id="event", **extra):
         event = dict(
             channel_type="channel",
@@ -66,26 +82,21 @@ class BotFixture(unittest.TestCase):
 
 
 class BotTest(BotFixture):
-    def test_slack_threads_and_retries(self):
+    @patch("bleau.fxtwitter.read", return_value=[])
+    def test_slack_threads_and_retries(self, read):
         for _ in range(2):
             self.send(
-                "<https://twitter.com/slug/status/4?a=1&amp;b=2|Twitter> https://x.com/slug/status/4?a=1&b=2",
+                "<https://twitter.com/slug/status/4?a=1&amp;b=2|Twitter> https://x.com/slug/status/4?s=other",
                 thread_ts="root",
             )
-        self.client.chat_postMessage.assert_called_once_with(
-            channel="C",
-            thread_ts="root",
-            text=f"<https://xnotme.com/slug/status/4?a=1&amp;b=2>\n{HINT}\n{THREAD_HINT}\n{TV_HINT}",
-            unfurl_links=False,
-            unfurl_media=False,
-        )
-        self.assertEqual(
-            self.client.reactions_add.call_args_list,
-            [
-                call(channel="C", timestamp="reply", name="thread"),
-                call(channel="C", timestamp="reply", name="tv"),
-            ],
-        )
+        read.assert_called_once_with("4")
+        self.client.chat_postMessage.assert_called_once()
+        reply = self.client.chat_postMessage.call_args.kwargs
+        self.assertEqual((reply["channel"], reply["thread_ts"]), ("C", "root"))
+        self.assertIn("xnotme.com/i/status/4", reply["text"])
+        self.assertNotIn("b=2", str(reply))
+        self.assertIn("Retry thread", str(reply["blocks"]))
+        self.client.reactions_add.assert_not_called()
         self.assertEqual(self.state.lookup("C", "reply"), ("C", "reply", None))
 
     def test_archive_link(self):

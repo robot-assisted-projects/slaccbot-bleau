@@ -19,16 +19,16 @@ FLOW = f"""Human channel messages only. Ignore bots, edits, retries and DMs.
 Ordinary links are deduplicated. Each listener has its own channel and user exclusions.
 Archive checks the configured publisher list and a nonempty path, not actual paywall
 status. Replies with archive.is/newest, removes query and fragment, never submits.
-Twitter or X domains become xnotme.com. For post links the bot adds :thread:
-to its reply. A member clicking or adding :thread: asks FxTwitter for the
-public conversation once per link reply. twitter_thread tracks that request.
-Earlier posts appear first, even across authors. The bot follows self-replies
-until they branch and marks the shared post in multi-author conversations.
-Earlier posts can be missing. The :tv: action downloads videos only from
-the shared author's thread.
-Photos may appear inline. Results can be incomplete and span up to four replies.
-reaction_failed means the bot could not add the emoji. Add it manually.
-For Twitter thread_unavailable, remove and add the reaction to retry.
+Twitter or X post links automatically unroll via FxTwitter, earliest available
+post first. The twitter listener follows replies across authors and their
+self-replies until they branch. Up to four Slack messages include bylines,
+reply targets, timestamps and available photos. Retry thread replaces a failed
+lookup. Other X links still become xnotme.com. Twitter videos from displayed
+posts are automatically queued as MP4s in the original Slack thread. twitter_tv
+tracks uploads for a page and twitter_video tracks each clip. Retry videos
+checks unconfirmed Slack shares and skips successful uploads. Delete removes
+one reply and cancels its queued uploads. Older links still support :thread:
+(twitter_thread) and :tv: reactions. Buttons need Slack interactivity enabled.
 Bluesky bsky.app/profile/.../post/... links automatically show the author's
 connected public posts in order with inline photos, up to four Slack replies.
 No reaction is needed. The thread stops at ambiguous branches. Each bluesky_video

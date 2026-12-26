@@ -5,7 +5,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 
-from . import activity, bluesky, threads_preview
+from . import activity, bluesky, threads_preview, twitter_messages
 from .changes import ApprovalRequired, draft_failure
 from .channels import Channels
 from .diagnostics import Context
@@ -63,6 +63,7 @@ class Bot:
         bot_id,
         github=None,
         *,
+        slack_bot_id=None,
         modifications_id="",
         troubleshooting_id="",
         support_pi=False,
@@ -72,6 +73,7 @@ class Bot:
         self.settings = settings
         self.team = team
         self.bot_id = bot_id
+        self.slack_bot_id = slack_bot_id
         self.mention = re.compile(r"<@" + re.escape(bot_id) + r"(?:\|[^>]+)?>")
         self.github = github
         self.channels = Channels(client, modifications_id, troubleshooting_id)
@@ -119,10 +121,8 @@ class Bot:
             self.quick.submit(self.join, event["channel"])
             return
         if kind == "reaction_added":
-            if event.get("reaction") == "thread":
-                self.request_twitter_thread(event)
-            elif event.get("reaction") == "tv":
-                self.request_twitter_tv(event)
+            if event.get("reaction") in ("thread", "tv"):
+                self.twitter_reaction(event)
             elif event.get("reaction") == "x":
                 self.quick.submit(self.replies.delete, event)
             return
@@ -165,17 +165,68 @@ class Bot:
                 )
                 continue
             queue = self.media if decision.upload else self.quick
-            if decision.feature in ("threads", "bluesky"):
+            if decision.feature in ("threads", "bluesky", "twitter"):
                 queue = self.previews
             trace.step("queued")
             if not queue.submit(self.deliver, context, decision, trace):
                 trace.step("rejected", "failed", "queue_full")
 
-    def request_twitter_thread(self, event):
+    def handle_action(self, payload, envelope_id):
+        """Bind actions to recorded messages, never to a user-supplied target."""
+        container = payload.get("container") or {}
+        message = payload.get("message") or {}
+        user = (payload.get("user") or {}).get("id")
+        channel, ts = container.get("channel_id"), container.get("message_ts")
+        actions = payload.get("actions") or []
+        author = message.get("user")
+        owned = (
+            author == self.bot_id
+            if author
+            else self.slack_bot_id and message.get("bot_id") == self.slack_bot_id
+        )
+        if (
+            payload.get("type") != "block_actions"
+            or (payload.get("team") or {}).get("id") != self.team
+            or container.get("type") != "message"
+            or not channel
+            or not ts
+            or not user
+            or user == self.bot_id
+            or (payload.get("channel") or {}).get("id") != channel
+            or message.get("ts") != ts
+            or not owned
+            or not isinstance(actions, list)
+            or len(actions) != 1
+            or not isinstance(actions[0], dict)
+            or actions[0].get("type") != "button"
+            or not envelope_id
+        ):
+            return
+        action = actions[0].get("action_id")
+        if action == twitter_messages.OPEN:
+            return  # Slack opens the URL. Socket Mode has already acknowledged it.
+        if self.state.lookup(channel, ts) != (channel, ts, None):
+            return
+        if not self.state.first("action:" + envelope_id):
+            return
+        if action == twitter_messages.DELETE:
+            self.quick.submit(self.replies.delete_message, channel, ts)
+        elif self.twitter_allowed(channel, user):
+            if action == twitter_messages.RETRY_THREAD:
+                self.request_twitter_thread(channel, ts, retry=True)
+            elif action == twitter_messages.RETRY_VIDEO:
+                if source := self.state.twitter_video_source(channel, ts):
+                    self.queue_twitter_tv(channel, source, notice_ts=ts)
+
+    def twitter_allowed(self, channel, user):
+        config = self.settings["twitter"]
+        return channel not in config["channels"] and user not in config["users"]
+
+    def twitter_reaction(self, event):
+        # Keep the instructions on previously issued link replies functional.
         item = event.get("item") or {}
         channel, ts = item.get("channel"), item.get("ts")
         user = event.get("user")
-        config = self.settings["twitter"]
         if (
             item.get("type") != "message"
             or not channel
@@ -185,54 +236,48 @@ class Bot:
             or user == self.bot_id
             or event.get("bot_id")
             or event.get("app_id")
-            or channel in config["channels"]
-            or user in config["users"]
+            or not self.twitter_allowed(channel, user)
         ):
             return
+        if event["reaction"] == "thread":
+            self.request_twitter_thread(channel, ts)
+        else:
+            self.queue_twitter_tv(channel, ts)
+
+    def request_twitter_thread(self, channel, ts, *, retry=False):
         if source := self.state.claim_twitter(channel, ts):
             context, post_id = source
             trace = self.state.history.start(context, "twitter_thread", "x.com")
             trace.step("queued")
             if not self.previews.submit(
-                self.replies.twitter_thread, context, ts, post_id, trace
+                self.replies.twitter_thread,
+                context,
+                ts,
+                post_id,
+                trace,
+                self.queue_twitter_tv if retry else None,
             ):
                 self.state.release_twitter(channel, ts)
                 trace.step("rejected", "failed", "queue_full")
 
-    def request_twitter_tv(self, event):
-        item = event.get("item") or {}
-        channel, ts = item.get("channel"), item.get("ts")
-        user = event.get("user")
-        config = self.settings["twitter"]
-        if (
-            item.get("type") != "message"
-            or not channel
-            or not ts
-            or event.get("item_user", self.bot_id) != self.bot_id
-            or not user
-            or user == self.bot_id
-            or event.get("bot_id")
-            or event.get("app_id")
-            or channel in config["channels"]
-            or user in config["users"]
-        ):
-            return
+    def queue_twitter_tv(self, channel, ts, clips=None, *, notice_ts=None):
         if source := self.state.claim_twitter_tv(channel, ts):
             context, post_id = source
             trace = self.state.history.start(context, "twitter_tv", "x.com")
             trace.step("queued")
             if not self.media.submit(
-                self.replies.twitter_tv, context, ts, post_id, trace
+                self.replies.twitter_tv, context, ts, post_id, trace, clips, notice_ts
             ):
                 self.state.release_twitter_tv(channel, ts)
                 trace.step("rejected", "failed", "queue_full")
                 if self.state.lookup(channel, ts):
                     try:
-                        self.replies.media_notice(
+                        self.replies.twitter_video_notice(
                             context,
-                            "The video queue is full, so I couldn't download the "
-                            "Twitter thread videos. Remove and re-add the 📺 reaction "
-                            "to try again later.",
+                            ts,
+                            "The video queue is full. Please retry the Twitter videos later.",
+                            retry=True,
+                            notice_ts=notice_ts,
                         )
                     except Exception:
                         trace.step("notice_failed", "failed", "queue_full")
@@ -240,18 +285,19 @@ class Bot:
     def deliver(self, context, decision, trace):
         if decision.upload:
             return self._video(context, decision.target, trace)
+        if decision.feature == "twitter" and (
+            post_id := twitter.post_id(decision.target)
+        ):
+            return self.replies.twitter_thread(
+                context, None, post_id, trace, self.queue_twitter_tv
+            )
         try:
             if decision.feature == "bluesky":
                 return self._bluesky(context, decision, trace)
             if decision.feature == "threads":
                 self._threads(context, decision, trace)
                 return
-            post_id = (
-                twitter.post_id(decision.target)
-                if decision.feature == "twitter"
-                else None
-            )
-            reply_id = self.replies.link(context, decision.target, trace, post_id)
+            reply_id = self.replies.link(context, decision.target, trace)
         except Exception:
             reason = "reply_failed" if trace.stage == "posting" else "listener_failed"
             trace.step("stopped", "failed", reason)

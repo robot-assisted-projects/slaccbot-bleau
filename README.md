@@ -7,22 +7,18 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | Trigger | Response in the original thread |
 | --- | --- |
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
-| Twitter or X link | The corresponding xnotme.com URL. On post links, react with 🧵 to read the Twitter thread or 📺 to download its videos in Slack. |
+| Twitter or X post | The public conversation appears automatically, with inline photos and separate MP4 uploads in the same Slack thread. |
 | Public Bluesky post | The author’s thread appears automatically with inline photos. Native videos follow as MP4 files in the same Slack thread. |
 | Public Threads post | The public embed link and available text, photos and videos. You can read the preview in Slack without a Threads account. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
 
-For Twitter/X posts, Slaccbot adds 🧵 (`:thread:`) to its own link reply. Only a member’s reaction starts the lookup. You can also add 🧵 manually if the bot couldn’t add it. Slaccbot sends numeric post IDs to [FxTwitter](https://docs.fxembed.com/api/twitter/operations/2threadid/) and shows public posts with photos and links to videos on X. Several people can click without creating duplicate copies.
+Paste a Twitter/X post link to read the conversation in Slack. No reaction is needed. Slaccbot sends numeric post IDs to [FxTwitter](https://docs.fxembed.com/api/twitter/operations/2threadid/). It displays each author’s available profile picture, name, handle and local post time. Replies identify the person they address. Dividers separate the posts and **Shared post** marks the link you pasted. **View on X** opens the original. **Delete** removes just that Slack reply and cancels its queued videos. Already uploaded files can be removed individually with ❌.
 
-If the shared post is a reply, 🧵 follows the conversation back to the earliest available post. It shows each author’s thread before the next person’s response, even when they replied partway through that thread. In conversations with multiple authors, each post links to its source and the one you shared is marked **Shared post**. Slaccbot skips unrelated replies and stops following an author’s self-replies where they branch.
+For a reply, Slaccbot starts with the earliest available post and includes the connected threads of the authors in the exchange. It skips other people’s side conversations and stops where an author’s self-replies branch. Each unroll uses at most four FxTwitter requests and four Slack messages for the text and photos. If the conversation is too long, the bot keeps the shared post in view and flags the cutoff. The Slack copy is a snapshot and does not follow later edits or deletions on X.
 
-For Twitter/X post links, Slaccbot also adds 📺 (`:tv:`) to its link reply. A member’s reaction fetches the public thread from FxTwitter, extracts distinct direct MP4s hosted on video.twimg.com and uploads each clip to the same Slack thread. The media worker downloads those MP4s through the proxy without yt-dlp’s generic extractor, rechecks HTTPS and video.twimg.com, applies the 1 GB limit and 10-minute download limit, and verifies a video stream with ffprobe. If no videos are found, the media queue is full or some downloads fail, the bot reports this in the original thread. Remove and re-add 📺 to retry failed clips from the original list. A shorter response on retry leaves missing clips pending. Refreshed query parameters do not cause duplicate uploads. After all clips succeed, further reactions are ignored.
+The bot automatically uploads distinct videos from the displayed posts, including earlier replies, with a caption linking each clip to its source. It uses the same FxTwitter data for text and video. The media worker accepts direct MP4s from video.twimg.com, enforces a 1 GB limit and a 10-minute download limit, and checks for a video stream with ffprobe. Private, deleted or unavailable posts and unsupported media may be missing.
 
-If a 📺 request fails, Slaccbot explains the cause in one reply in the original thread. Oversized clips show the 1 GB limit and the reported file size when available. Retrying the same oversized file won’t help. For multiple failures, the reply gives a count and up to three distinct explanations.
-
-If Slack loses the final upload confirmation, check the thread and remove and re-add 📺. Slaccbot checks the saved file ID in the original channel and thread. It holds that clip until it can confirm the share, even across restarts. Other failed clips can still retry.
-
-FxTwitter can return incomplete threads. Private or deleted posts may be unavailable. If the lookup fails, remove and re-add your reaction to retry. Slaccbot makes up to four FxTwitter requests per unroll and shows up to four Slack replies, each with its own ❌ control. If the conversation is too long, the bot keeps the shared post in view and flags the cutoff. The Slack copy is a snapshot and does not follow later edits or deletions on X.
+If FxTwitter cannot retrieve the conversation, the bot offers **Retry thread** and a fallback xnotme link. Non-post X links still get the xnotme link. Video failures are explained in the thread. **Retry videos** appears for temporary failures or an unconfirmed Slack upload. The bot checks the saved Slack file ID before retrying an uncertain upload, skips successful clips and keeps the original list even if a later response omits a clip. Existing 🧵 and 📺 controls on older link replies continue to work.
 
 Paste a `bsky.app/profile/…/post/…` link anywhere in a channel or thread where the bot listens. Slaccbot looks up the shared post through [Bluesky’s public thread API](https://bsky.network/docs/bluesky-api/viewing-threads/) without signing in. You can share a post from the middle. Slaccbot follows the author’s connected posts in both directions, numbers them in order and stops where the author branches into multiple replies. It skips other people’s replies, quoted posts and external video cards. Private, deleted or missing posts can interrupt the thread. Long threads use up to four Slack replies and always include the shared post.
 
@@ -67,9 +63,7 @@ For uploads, a trace distinguishes getting an upload URL, connecting, sending th
 
 Queries exclude records exactly 24 hours after arrival. Startup and a once-per-minute cleanup remove expired rows even during idle periods. No older messages are backfilled. Separate bookkeeping keeps event IDs for 24 hours, rate-limit entries for one hour, and listener reply identifiers until deletion so ❌ still works later. To recognize follow-ups across restarts, the bot keeps the channel, thread, member, scope and last question and answer timestamps for 24 hours after the latest answer. It stores no conversation text. The 24-hour window applies to this installation's diagnostics. Slack posts and data sent to DeepSeek have their own retention policies.
 
-For a pending 🧵 action, the bot keeps the Twitter post ID, Slack reply and parent identifiers, and public reporting flag across restarts. It removes that mapping after posting the expansion or deleting the link reply with ❌. It stores no tweet text or images in SQLite.
-
-For a pending 📺 action, the bot keeps the Twitter post ID, Slack reply and parent identifiers, and one-way hashes of the original clip paths, completion status and Slack file IDs awaiting confirmation. These records survive restarts until all clips succeed or the link reply is deleted with ❌. It stores no tweet text, video URLs or media in SQLite.
+For Twitter retries, Slaccbot keeps the post ID, Slack reply and parent identifiers, public reporting flag and any retry notice identifier. Video bookkeeping includes hashes of the original clip paths, completion status and Slack file IDs awaiting confirmation. Pending actions survive restarts until completed or the source reply is deleted by the bot. SQLite stores no tweet text, profile names, media URLs or media.
 
 The Compose stack disables Docker's separate container logs. Use `docker compose exec bot python -m bleau.status` for a read-only summary grouped by feature, outcome and reason, with last occurrence in UTC and count. Use `docker compose ps` for container state.
 
@@ -91,7 +85,9 @@ The helper writes individual Compose secret files inside a private, Git-ignored 
 
 ### Slack permissions
 
-The manifest uses bot scopes only. Channels and private groups provide message events and channel metadata. The bot also uses public channel joining, chat posting and deletion, file uploads and deletion, and DM events. It uses `reactions:write` to add 🧵 and `reactions:read` for member reactions. It uses `files:read` to [check uncertain video shares](https://docs.slack.dev/reference/methods/files.info/) by file ID. It recognizes mentions in ordinary channel message events to avoid double processing.
+For an existing installation, keep **Socket Mode** enabled and turn on **Interactivity** under **Interactivity & Shortcuts** in the [Slack app settings](https://api.slack.com/apps). Save the change. Socket Mode receives button clicks without a public Request URL. Automatic unrolling and uploads work independently of the buttons.
+
+The manifest uses bot scopes only. Channels and private groups provide message events and channel metadata. The bot also uses public channel joining, chat posting and deletion, file uploads and deletion, and DM events. It uses `reactions:read` for member reactions. It uses `files:read` to [check uncertain video shares](https://docs.slack.dev/reference/methods/files.info/) by file ID. It recognizes mentions in ordinary channel message events to avoid double processing.
 
 The following extra permissions are reserved for future features. Granting a scope authorizes the bot to use it now, even before a feature is written. Register any new slash commands or events separately in the manifest.
 
@@ -100,6 +96,7 @@ The following extra permissions are reserved for future features. Granting a sco
 | `app_mentions:read`, `commands` | Dedicated mention events, shortcuts and slash commands |
 | `im:read`, `im:write` | Inspect DM conversation metadata and open DMs |
 | `users:read`, `emoji:read` | Look up workspace profiles and custom emoji |
+| `reactions:write` | Add or remove bot reactions |
 | `pins:read`, `bookmarks:read` | Retrieve pins and channel bookmarks |
 
 ## Enable Pi for change proposals and troubleshooting

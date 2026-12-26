@@ -40,6 +40,11 @@ class State:
                 PRIMARY KEY(channel,ts,video),
                 FOREIGN KEY(channel,ts) REFERENCES twitter_tv_links(channel,ts) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS twitter_video_notices (
+                channel TEXT, ts TEXT, source_ts TEXT, PRIMARY KEY(channel,ts),
+                FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE,
+                FOREIGN KEY(channel,source_ts) REFERENCES twitter_tv_links(channel,ts) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS requests (member TEXT, created INTEGER);
             CREATE TABLE IF NOT EXISTS questions (member TEXT, created INTEGER);
             CREATE TABLE IF NOT EXISTS processed_reviews (id INTEGER PRIMARY KEY);
@@ -126,6 +131,8 @@ class State:
         file=None,
         *,
         twitter=None,
+        twitter_tv=None,
+        video_retry_of=None,
         expanded_from=None,
         tv_clip=None,
     ):
@@ -143,12 +150,26 @@ class State:
                 )
             if twitter:
                 context, post_id = twitter
-                values = (channel, ts, context.thread, context.public, post_id)
                 self.db.execute(
-                    "INSERT OR IGNORE INTO twitter_links VALUES (?,?,?,?,?)", values
+                    "INSERT OR IGNORE INTO twitter_links VALUES (?,?,?,?,?)",
+                    (channel, ts, context.thread, context.public, post_id),
                 )
+            if twitter_tv:
+                context, post_id, clips = twitter_tv
                 self.db.execute(
-                    "INSERT OR IGNORE INTO twitter_tv_links VALUES (?,?,?,?,?)", values
+                    "INSERT OR IGNORE INTO twitter_tv_links VALUES (?,?,?,?,?)",
+                    (channel, ts, context.thread, context.public, post_id),
+                )
+                # Save only the clip hashes belonging to this page before queuing.
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO twitter_tv_progress (channel,ts,video) VALUES (?,?,?)",
+                    ((channel, ts, key) for key in clips),
+                )
+            if video_retry_of:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO twitter_video_notices "
+                    "SELECT channel, ?, ts FROM twitter_tv_links WHERE channel=? AND ts=?",
+                    (ts, channel, video_retry_of),
                 )
             if expanded_from:
                 # Consume the action with the first page, even if the bot
@@ -157,6 +178,14 @@ class State:
                     "DELETE FROM twitter_links WHERE channel=? AND ts=?",
                     (channel, expanded_from),
                 )
+
+    def twitter_video_source(self, channel, ts):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT source_ts FROM twitter_video_notices WHERE channel=? AND ts=?",
+                (channel, ts),
+            ).fetchone()
+            return row[0] if row else None
 
     def claim_twitter(self, channel, ts):
         """Only one queued or running expansion per bot reply."""

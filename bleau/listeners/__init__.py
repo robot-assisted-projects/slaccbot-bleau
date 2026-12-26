@@ -65,7 +65,8 @@ def decisions(event, settings):
             if not target:
                 continue
             matched = True
-            key = (listener.name, target)
+            identity = twitter.post_id(target) if listener.name == "twitter" else None
+            key = (listener.name, identity or target)
             if key in seen:
                 continue
             seen.add(key)

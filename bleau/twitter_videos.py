@@ -47,3 +47,11 @@ def clips(posts):
             if url:
                 result.setdefault(clip_id(url), url)
     return result
+
+
+def labeled(post, number):
+    """Keep the caption with the validated source. Neither is persisted."""
+    handle = post["author"]["screen_name"]
+    source = f"https://x.com/{handle}/status/{post['id']}"
+    caption = f"Twitter video · <{source}|Post {number} by @{handle}>"
+    return {key: (url, caption) for key, url in clips([post]).items()}

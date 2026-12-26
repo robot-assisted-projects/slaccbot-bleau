@@ -1,7 +1,7 @@
 {
   "display_information": {
     "name": "Slaccbot Bleau",
-    "description": "Shares archive and X links, uploads videos in threads, and drafts changes by mention in #slaccbot-bleau-modifications."
+    "description": "Unrolls public posts, shares archive links, uploads videos and drafts changes in #slaccbot-bleau-modifications."
   },
   "features": {
     "app_home": {
@@ -40,6 +40,9 @@
     }
   },
   "settings": {
+    "interactivity": {
+      "is_enabled": true
+    },
     "event_subscriptions": {
       "bot_events": [
         "channel_created",
