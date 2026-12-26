@@ -1,5 +1,6 @@
 """Slack bookkeeping and bounded diagnostic history in a per-workspace database."""
 
+import hashlib
 import sqlite3
 import threading
 import time
@@ -34,6 +35,11 @@ class State:
                 channel TEXT, ts TEXT, thread TEXT, public INTEGER, post_id TEXT,
                 PRIMARY KEY(channel,ts),
                 FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS twitter_tv_progress (
+                channel TEXT, ts TEXT, video TEXT,
+                PRIMARY KEY(channel,ts,video),
+                FOREIGN KEY(channel,ts) REFERENCES twitter_tv_links(channel,ts) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS requests (member TEXT, created INTEGER);
             CREATE TABLE IF NOT EXISTS questions (member TEXT, created INTEGER);
@@ -159,6 +165,31 @@ class State:
     def release_twitter_tv(self, channel, ts):
         with self.lock:
             self.expanding_tv.discard((channel, ts))
+
+    @staticmethod
+    def _video_digest(url):
+        return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+    def twitter_tv_done(self, channel, ts, url):
+        with self.lock:
+            return (
+                self.db.execute(
+                    "SELECT 1 FROM twitter_tv_progress "
+                    "WHERE channel=? AND ts=? AND video=?",
+                    (channel, ts, self._video_digest(url)),
+                ).fetchone()
+                is not None
+            )
+
+    def mark_twitter_tv(self, channel, ts, url):
+        digest = self._video_digest(url)
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO twitter_tv_progress "
+                "SELECT ?,?,? WHERE EXISTS ("
+                "SELECT 1 FROM twitter_tv_links WHERE channel=? AND ts=?)",
+                (channel, ts, digest, channel, ts),
+            )
 
     def lookup(self, channel=None, ts=None, file=None):
         with self.lock:

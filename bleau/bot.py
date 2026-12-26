@@ -226,6 +226,16 @@ class Bot:
             ):
                 self.state.release_twitter_tv(channel, ts)
                 trace.step("rejected", "failed", "queue_full")
+                if self.state.lookup(channel, ts):
+                    try:
+                        self.replies.media_notice(
+                            context,
+                            "The video queue is full, so I couldn't download the "
+                            "Twitter thread videos. Remove and re-add the 📺 reaction "
+                            "to try again later.",
+                        )
+                    except Exception:
+                        trace.step("notice_failed", "failed", "queue_full")
 
     def deliver(self, context, decision, trace):
         if decision.upload:
@@ -363,7 +373,7 @@ class Bot:
     def request_change(self, context, user, request):
         channel, thread = context.channel, context.thread
         if not request or len(request) > 3000:
-            msg = "Mention me with a change request of 1\u20133,000 characters. Keep secrets out of public PRs."
+            msg = "Mention me with a change request of 1–3,000 characters. Keep secrets out of public PRs."
         elif not self.github:
             msg = "Drafting is offline until GitHub and Pi are configured."
         elif not self.state.admit(user):
@@ -372,7 +382,7 @@ class Bot:
             trace = self.state.history.start(context, "proposal")
             trace.step("queued")
             if self.proposals.submit(self.draft, channel, thread, request, trace):
-                msg = "I\u2019ll ask Pi for a draft PR. Proposed code will be public on GitHub."
+                msg = "I’ll ask Pi for a draft PR. Proposed code will be public on GitHub."
             else:
                 trace.step("rejected", "failed", "queue_full")
                 msg = "The drafting queue is full. Please try again later."

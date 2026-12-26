@@ -115,7 +115,7 @@ class Replies:
             if not posts:
                 if self.state.lookup(channel, source_ts):
                     text = (
-                        "I couldn\u2019t retrieve this Twitter thread. Try removing and "
+                        "I couldn’t retrieve this Twitter thread. Try removing and "
                         "adding 🧵 again later, or use the xnotme link above."
                     )
                     reply = post(self.client, channel, f"{text}\n{HINT}", thread)
@@ -155,7 +155,7 @@ class Replies:
             if not posts:
                 if self.state.lookup(channel, source_ts):
                     text = (
-                        "I couldn\u2019t retrieve this Twitter thread. Try removing and "
+                        "I couldn’t retrieve this Twitter thread. Try removing and "
                         "adding 📺 again later, or use the xnotme link above."
                     )
                     reply = post(self.client, channel, f"{text}\n{HINT}", thread)
@@ -163,9 +163,12 @@ class Replies:
                 trace.step("stopped", "failed", "thread_unavailable")
                 return
             videos = twitter_videos.urls(posts)
+            completed = sum(
+                self.state.twitter_tv_done(channel, source_ts, url) for url in videos
+            )
             trace.metrics.update(
                 videos_requested=len(videos),
-                videos_uploaded=0,
+                videos_uploaded=completed,
             )
             if not videos:
                 if not self.state.lookup(channel, source_ts):
@@ -188,6 +191,8 @@ class Replies:
                 if not self.state.lookup(channel, source_ts):
                     trace.step("stopped", "skipped", "source_deleted")
                     return
+                if self.state.twitter_tv_done(channel, source_ts, url):
+                    continue
                 child = self.state.history.start(
                     context, "twitter_video", "video.twimg.com"
                 )
@@ -212,12 +217,12 @@ class Replies:
                     child.step("stopped", "failed", reason)
                 else:
                     child.step("posted", "success", reply_id=file_id)
+                    self.state.mark_twitter_tv(channel, source_ts, url)
                     uploaded += 1
-                    trace.metrics["videos_uploaded"] = uploaded
+                    trace.metrics["videos_uploaded"] = completed + uploaded
                     trace.progress()
                     first = first or file_id
-                    self.state.consume_twitter_tv(channel, source_ts)
-            missing = len(videos) - uploaded
+            missing = len(videos) - completed - uploaded
             if missing:
                 if len(videos) == 1:
                     notice = "I couldn't upload the Twitter thread video."
@@ -226,11 +231,15 @@ class Replies:
                         f"I couldn't upload {missing} of {len(videos)} "
                         "Twitter thread videos."
                     )
+                notice += (
+                    " Remove and re-add the 📺 reaction to retry the failed videos."
+                )
                 if self.state.lookup(channel, source_ts):
                     reply = post(self.client, channel, f"{notice}\n{HINT}", thread)
                     self.state.save(channel, reply["ts"])
                 trace.step("incomplete", "failed", "partial_media", reply_id=first)
             else:
+                self.state.consume_twitter_tv(channel, source_ts)
                 trace.step("posted", "success", reply_id=first)
         except Exception:
             trace.step(
