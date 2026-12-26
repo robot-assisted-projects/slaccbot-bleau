@@ -73,7 +73,14 @@ def draft_failure(stage, exc):
 
 
 def editable(path):
-    return path in {"listeners.toml", "README.md"} or bool(
+    # The media image also runs the shared HTTP server. Only the two
+    # downloader modules are in scope for proposals and review revisions.
+    return path in {
+        "listeners.toml",
+        "README.md",
+        "workers/media.py",
+        "workers/threads_video.py",
+    } or bool(
         re.fullmatch(
             r"(?:bleau|tests)/(?:[a-z_][a-z_0-9]*/)*[a-z_][a-z_0-9]*\.py", path
         )
@@ -232,7 +239,7 @@ class GitHub:
         if (
             tree["truncated"]
             or not 0 < len(entries) <= 80
-            or sum(e.get("size", 0) for e in entries) > 300_000
+            or sum(e.get("size", 0) for e in entries) > 350_000
         ):
             raise ValueError("unexpected source tree")
         files = {}

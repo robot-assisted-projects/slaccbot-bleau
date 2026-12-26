@@ -240,6 +240,17 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse(self.writes)
         self.assertEqual(self.report(), ("failed", "approval_check_failed"))
 
+    def test_media_worker_revision_uses_existing_proposal_branch(self):
+        path = "workers/media.py"
+        self.github.snapshot.return_value = ("tree", {path: "old = True"})
+        self.pi.return_value = {path: "revised = True"}
+        self.poller.poll()
+        self.assertEqual(self.pi.call_args.args[1][path], "old = True")
+        [(_, body)] = self.writes
+        commit = body["variables"]["input"]
+        self.assertEqual(commit["branch"]["branchName"], BRANCH)
+        self.assertEqual(commit["fileChanges"]["additions"][0]["path"], path)
+
     def test_reject_unsafe_edits_without_repeating_on_each_poll(self):
         self.pi.return_value = {".github/CODEOWNERS": "* @other"}
         self.poller.poll()

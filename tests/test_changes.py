@@ -168,10 +168,35 @@ class ChangesTest(unittest.TestCase):
             self.github.draft("test")
         self.assertFalse(self.writes)
 
+    def test_snapshot_prompt_and_validator_include_only_media_workers(self):
+        allowed = {"workers/media.py", "workers/threads_video.py"}
+        tree = self.api("/git/trees/base?recursive=1")
+        tree["tree"] = [
+            {"path": str(p), "mode": "100644", "sha": "example", "size": 10}
+            for p in Path("workers").glob("*.py")
+        ]
+        blob = self.api("/git/blobs/example")
+        with patch.object(self.github, "api", side_effect=[tree, blob, blob]):
+            _, files = self.github.snapshot("base")
+        self.assertEqual(set(files), allowed)
+        for path in allowed:
+            self.assertIn(path, pi.SYSTEM)
+            with self.assertRaises(SyntaxError):
+                validate({path: "broken = ("}, files)
+        edits = dict.fromkeys(allowed, "value = 1")
+        self.assertEqual(validate(edits, files), edits)
+
     def test_model_may_not_edit_integrations_or_traverse_paths(self):
         for name in [
             ".env",
             "workers/pi.py",
+            "workers/http_worker.py",
+            "workers/proxy.py",
+            "workers/another.py",
+            "workers/media.py/../pi.py",
+            "workers/threads_video.py.bak",
+            "deploy/deploy.py",
+            "requirements-media.txt",
             "secrets/github",
             ".github/CODEOWNERS",
             "bleau/../example.py",
@@ -202,11 +227,11 @@ class ChangesTest(unittest.TestCase):
     def test_source_limit_leaves_room_for_growth(self):
         tree = self.api("/git/trees/base?recursive=1")
         with patch.object(self.github, "api", return_value=tree) as api:
-            tree["tree"][0]["size"] = 300_001
+            tree["tree"][0]["size"] = 350_001
             with self.assertRaises(ValueError):
                 self.github.snapshot("base")
             api.assert_called_once()
-            tree["tree"][0]["size"] = 210_000
+            tree["tree"][0]["size"] = 350_000
             api.side_effect = [tree, self.api("/git/blobs/example")]
             self.assertIn("bleau/bot.py", self.github.snapshot("base")[1])
 
