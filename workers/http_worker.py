@@ -38,7 +38,14 @@ def run(args, timeout, *, stdin=None, env=None, stderr=subprocess.DEVNULL):
         return output
 
 
-def make_handler(handler, content_type, *, chunk_size=64 * 1024, write_timeout=30):
+def make_handler(
+    handler,
+    content_type,
+    *,
+    chunk_size=64 * 1024,
+    write_timeout=30,
+    max_request_bytes=512_000,
+):
     class Request(BaseHTTPRequestHandler):
         timeout = 30
 
@@ -57,7 +64,7 @@ def make_handler(handler, content_type, *, chunk_size=64 * 1024, write_timeout=3
 
         def do_POST(self):
             size = int(self.headers.get("Content-Length", "0"))
-            if self.path != "/" or not 0 < size <= 512_000:
+            if self.path != "/" or not 0 < size <= max_request_bytes:
                 return self.send_error(400)
             started = False
             try:

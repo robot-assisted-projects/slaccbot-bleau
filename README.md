@@ -113,7 +113,7 @@ docker compose -f compose.yaml -f compose.pi.yaml up -d --no-deps --force-recrea
 
 The bot checks the robot identity, owner file, owner access and [active rules on main](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) before asking Pi and again before publishing. It pauses if GitHub hides the bypass list, if the robot has an exception or if an unrecognized exception is present. The bot creates a fresh `bleau/` branch and a draft PR. It never approves, merges, restarts or deploys proposals. Requests are limited to 3,000 characters, one per member every five minutes and twelve per hour overall.
 
-Pi has up to one hour to generate each proposal, in addition to queue time and GitHub checks. It handles one proposal at a time. The bot accepts up to 80 editable source files totaling 350,000 bytes. If drafting fails, Slack reports the failed step. Diagnostics record stage timings and a fixed reason without storing the request or generated code. If publication is uncertain, check GitHub before retrying.
+Pi has up to one hour to generate each proposal, in addition to queue time and GitHub checks. It handles one proposal at a time. The bot accepts up to 80 editable source files totaling 1 MB (1,000,000 UTF-8 bytes) per draft or revision, before JSON encoding. If drafting fails, Slack reports the failed step. Diagnostics record stage timings and a fixed reason without storing the request or generated code. If publication is uncertain, check GitHub before retrying.
 
 A separate troubleshooting worker handles one question at a time. It has up to ten minutes per answer once generation starts. If it times out, the bot returns a local summary and records `support_timeout`.
 

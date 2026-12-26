@@ -32,9 +32,13 @@ def sparse_clip(tmp, size):
 
 
 @contextmanager
-def local_worker(handler):
+def local_worker(handler, **options):
     request = make_handler(
-        handler, "video/mp4", chunk_size=CHUNK, write_timeout=STREAM_WRITE_TIMEOUT
+        handler,
+        "video/mp4",
+        chunk_size=CHUNK,
+        write_timeout=STREAM_WRITE_TIMEOUT,
+        **options,
     )
     client_socket, server_socket = socket.socketpair()
 

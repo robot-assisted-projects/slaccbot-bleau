@@ -5,7 +5,13 @@ import os
 import subprocess
 from pathlib import Path
 
-from bleau.proposal_limits import PROPOSAL_TIMEOUT, PROVIDER_GRACE, SUPPORT_TIMEOUT
+from bleau.proposal_limits import (
+    PROPOSAL_REQUEST_BYTES,
+    PROPOSAL_SOURCE_BYTES,
+    PROPOSAL_TIMEOUT,
+    PROVIDER_GRACE,
+    SUPPORT_TIMEOUT,
+)
 
 from .http_worker import Rejected, run, serve
 
@@ -63,6 +69,9 @@ request secrets, give links, ping people, use formatting or claim to make a chan
 
 
 def propose(data, tmp):
+    size = sum(len(text.encode()) for text in data.get("sources", {}).values())
+    if size > PROPOSAL_SOURCE_BYTES:
+        raise Rejected("source_too_large")
     try:
         return invoke(data, tmp, SYSTEM, PROPOSAL_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -119,4 +128,4 @@ if __name__ == "__main__":
     if os.environ.get("PI_PROFILE") == "support":
         serve(troubleshoot, "text/plain")
     else:
-        serve(propose, "application/json")
+        serve(propose, "application/json", max_request_bytes=PROPOSAL_REQUEST_BYTES)

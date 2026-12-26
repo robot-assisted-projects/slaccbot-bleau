@@ -9,8 +9,11 @@ from bleau.changes import REPO, ApprovalRequired, GitHub, validate
 from bleau.proposal_limits import (
     MODEL_TUNNEL_TIMEOUT,
     PROPOSAL_CLIENT_TIMEOUT,
+    PROPOSAL_REQUEST_BYTES,
+    PROPOSAL_SOURCE_BYTES,
     PROPOSAL_TIMEOUT,
 )
+from bleau.services import ask_pi
 from tests.test_bot import BotFixture
 from tests.test_streaming import local_worker
 from workers import pi
@@ -227,13 +230,33 @@ class ChangesTest(unittest.TestCase):
     def test_source_limit_leaves_room_for_growth(self):
         tree = self.api("/git/trees/base?recursive=1")
         with patch.object(self.github, "api", return_value=tree) as api:
-            tree["tree"][0]["size"] = 350_001
+            tree["tree"][0]["size"] = 1_000_001
             with self.assertRaises(ValueError):
                 self.github.snapshot("base")
             api.assert_called_once()
-            tree["tree"][0]["size"] = 350_000
+            tree["tree"][0]["size"] = 1_000_000
             api.side_effect = [tree, self.api("/git/blobs/example")]
             self.assertIn("bleau/bot.py", self.github.snapshot("base")[1])
+
+    def test_full_snapshot_with_json_escaping_and_feedback_reaches_pi(self):
+        self.assertEqual(PROPOSAL_SOURCE_BYTES, 1_000_000)
+        files = {"README.md": "\x1f" * 999_998, "listeners.toml": "é"}
+        request = {"reviews": [{"summary": "a" * 31_950}]}
+        with (
+            patch("workers.pi.invoke", return_value=b"{}") as invoke,
+            local_worker(pi.propose, max_request_bytes=PROPOSAL_REQUEST_BYTES),
+        ):
+            self.assertEqual(ask_pi(request, files), {})
+        self.assertEqual(
+            invoke.call_args.args[0], {"request": request, "sources": files}
+        )
+
+    def test_worker_rejects_one_extra_source_byte_before_model(self):
+        files = {"README.md": "x" * 999_999, "listeners.toml": "é"}
+        with patch("workers.pi.invoke") as invoke:
+            with self.assertRaisesRegex(pi.Rejected, "source_too_large"):
+                pi.propose({"sources": files}, None)
+            invoke.assert_not_called()
 
 
 class ProposalFailures(BotFixture):

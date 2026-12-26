@@ -7,7 +7,7 @@ import secrets
 import tomllib
 from urllib.request import Request, urlopen
 
-from .proposal_limits import PROPOSAL_TIMEOUT
+from .proposal_limits import PROPOSAL_SOURCE_BYTES, PROPOSAL_TIMEOUT
 from .services import ask_pi
 
 REPO = "robot-assisted-projects/slaccbot-bleau"
@@ -239,7 +239,7 @@ class GitHub:
         if (
             tree["truncated"]
             or not 0 < len(entries) <= 80
-            or sum(e.get("size", 0) for e in entries) > 350_000
+            or sum(e.get("size", 0) for e in entries) > PROPOSAL_SOURCE_BYTES
         ):
             raise ValueError("unexpected source tree")
         files = {}
