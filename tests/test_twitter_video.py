@@ -172,6 +172,7 @@ class TwitterVideoTest(BotFixture):
             self.client.files_completeUploadExternal.call_args_list, 1
         ):
             self.assertEqual(call_args.kwargs["thread_ts"], "root")
+            self.assertIn(HINT, call_args.kwargs["initial_comment"])
             self.assertIn(
                 f"Post {index} by @example", call_args.kwargs["initial_comment"]
             )
@@ -274,6 +275,8 @@ class TwitterVideoTest(BotFixture):
             fetch.assert_called_once_with(VIDEO1)
         self.assertIsNone(self.state.twitter_video_source("C", "notice"))
         self.assertNotIn("Retry videos", str(self.client.chat_update.call_args))
+        self.assertNotIn(HINT, str(self.client.chat_update.call_args))
+        self.assertIn("Delete", str(self.client.chat_update.call_args))
         self.assertEqual(self.client.chat_update.call_args.kwargs["ts"], "notice")
         self.client.files_completeUploadExternal.assert_called_once()
 
@@ -315,7 +318,8 @@ class TwitterVideoTest(BotFixture):
         self.assertIn("1 of 2", notice["text"])
         self.assertIn("no playable video track", notice["text"])
         self.assertIn("Retry videos", str(notice["blocks"]))
-        self.assertIn(HINT, notice["text"])
+        self.assertIn("Delete", str(notice["blocks"]))
+        self.assertNotIn(HINT, str(notice))
 
     def test_oversize_worker_response_explains_size_in_one_thread_reply(self):
         self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
@@ -338,7 +342,7 @@ class TwitterVideoTest(BotFixture):
             channel="C",
             thread_ts="root",
             text="The Twitter video is 1.25 GB, over Slack’s 1 GB limit. "
-            f"Retrying the same file won’t help. Use a smaller video.\n{HINT}",
+            "Retrying the same file won’t help. Use a smaller video.",
             unfurl_links=False,
             unfurl_media=False,
             blocks=ANY,
@@ -434,7 +438,8 @@ class TwitterVideoTest(BotFixture):
         self.assertEqual((notice["channel"], notice["thread_ts"]), ("C", "root"))
         self.assertIn("queue is full", notice["text"])
         self.assertIn("Retry videos", str(notice["blocks"]))
-        self.assertIn(HINT, notice["text"])
+        self.assertIn("Delete", str(notice["blocks"]))
+        self.assertNotIn(HINT, str(notice))
         self.assertIsNotNone(self.state.lookup("C", "reply"))
         self.assertIsNotNone(self.state.claim_twitter_tv("C", "reply"))
         self.state.release_twitter_tv("C", "reply")
@@ -473,7 +478,7 @@ class TwitterVideoTest(BotFixture):
             self.assertIn("1 of 2", notice["text"])
             self.assertIn("X is temporarily limiting video downloads", notice["text"])
             self.assertIn("Retry videos", str(notice["blocks"]))
-            self.assertIn(HINT, notice["text"])
+            self.assertNotIn(HINT, str(notice))
             self.click("twitter_retry_video", "notice", "retry")
             self.click(
                 "twitter_retry_video", "notice", "duplicate", user={"id": "another"}

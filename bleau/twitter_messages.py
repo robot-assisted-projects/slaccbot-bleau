@@ -46,10 +46,9 @@ def actions(post_path=None, retry=None):
     return {"type": "actions", "elements": buttons}
 
 
-def notice(message, hint, *, post_path=None, retry=None):
+def notice(message, *, post_path=None, retry=None):
     return [
         section(message, "mrkdwn"),
-        context(text(hint)),
         actions(post_path, retry),
     ]
 
@@ -110,8 +109,8 @@ def _media(post, number, clips):
         yield section(f"<https://x.com/i/status/{post['id']}|{label}>", "mrkdwn")
 
 
-def messages(posts, post_id, hint, *, upload_videos=True, issues=()):
-    """Keep each post together and reserve space for the header, hint and buttons."""
+def messages(posts, post_id, *, upload_videos=True, issues=()):
+    """Keep each post together and reserve space for notes and buttons."""
     positions = {
         p["id"]: (i, p["author"]["screen_name"]) for i, p in enumerate(posts, 1)
     }
@@ -160,7 +159,6 @@ def messages(posts, post_id, hint, *, upload_videos=True, issues=()):
         title,
         source,
         actions(post_path),
-        hint,
         earlier=parent_id(posts[0]),
         final_note=twitter_context(issues),
     )

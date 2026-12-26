@@ -109,7 +109,10 @@ def without_images(blocks, *, photos=False, photo_links=True):
 
 
 def note_on_page(blocks, note):
-    """Add a short notice to the existing footer without using another block."""
+    """Use a spare block before the buttons, or reuse the footer on full pages."""
+    if len(blocks) < 50:
+        blocks.insert(-1, context(text(note)))
+        return
     footer = blocks[-2]
     blocks[-2] = context(text(note), *footer["elements"])
 
@@ -134,7 +137,7 @@ def _parts(entry):
         yield blocks, len(part)
 
 
-def pages(entries, title, source, actions, hint, *, earlier=False, final_note=""):
+def pages(entries, title, source, actions, hint=None, *, earlier=False, final_note=""):
     """Keep posts together, including the one shared, even when the window is cut."""
     groups = [[]]
     size = used = anchor_page = 0
@@ -186,6 +189,10 @@ def pages(entries, title, source, actions, hint, *, earlier=False, final_note=""
                 )
             if final_note:
                 notes.append(final_note)
-        footer = "\n".join([*notes, hint])
-        blocks.extend([context(text(footer)), actions])
-        yield Page(f"{heading} · {source}\n{footer}", blocks, clips, unavailable)
+        if hint:
+            notes.append(hint)
+        if notes:
+            blocks.append(context(text("\n".join(notes))))
+        blocks.append(actions)
+        summary = "\n".join([f"{heading} · {source}", *notes])
+        yield Page(summary, blocks, clips, unavailable)

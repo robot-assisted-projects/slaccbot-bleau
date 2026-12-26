@@ -99,9 +99,12 @@ class Replies:
             "threads": "⏳ Unrolling the Threads conversation…",
         }[decision.feature]
         is_twitter = decision.feature == "twitter"
-        renderer = twitter_messages if is_twitter else preview_messages
-        blocks = renderer.notice(message, HINT)
-        text = f"{message}\n{HINT}"
+        if is_twitter:
+            blocks = twitter_messages.notice(message)
+            text = message
+        else:
+            blocks = preview_messages.notice(message, HINT)
+            text = f"{message}\n{HINT}"
         if ts:
             self.client.chat_update(
                 channel=context.channel, ts=ts, text=text, blocks=blocks
@@ -136,20 +139,24 @@ class Replies:
             f"{reason} <https://xnotme.com{post_path}|Try xnotme>",
             twitter_messages.notice(
                 reason,
-                HINT,
                 post_path=post_path,
                 retry=twitter_messages.RETRY_THREAD,
             ),
+            show_hint=False,
         )
 
-    def _failure_update(self, context, ts, message, blocks):
+    def _failure_update(self, context, ts, message, blocks, *, show_hint=True):
         """Keep errors on the progress reply, even if Slack rejects buttons."""
         channel = context.channel
         if not self.state.lookup(channel, ts):
             return
+        fallback = f"{message}\n{HINT}"
         try:
             self.client.chat_update(
-                channel=channel, ts=ts, text=f"{message}\n{HINT}", blocks=blocks
+                channel=channel,
+                ts=ts,
+                text=fallback if show_hint else message,
+                blocks=blocks,
             )
         except SlackApiError as exc:
             if exc.response.get("error") == "message_not_found":
@@ -159,7 +166,7 @@ class Replies:
                 raise
             if self.state.lookup(channel, ts):
                 self.client.chat_update(
-                    channel=channel, ts=ts, text=f"{message}\n{HINT}", blocks=[]
+                    channel=channel, ts=ts, text=fallback, blocks=[]
                 )
 
     def twitter_thread(self, context, source_ts, post_id, trace, queue_videos=None):
@@ -208,7 +215,6 @@ class Replies:
             for page in twitter_messages.messages(
                 posts,
                 post_id,
-                HINT,
                 upload_videos=queue_videos is not None,
                 issues=issues,
             ):
@@ -343,23 +349,19 @@ class Replies:
         self, context, source_ts, message, *, retry, notice_ts=None
     ):
         blocks = twitter_messages.notice(
-            message, HINT, retry=twitter_messages.RETRY_VIDEO if retry else None
+            message, retry=twitter_messages.RETRY_VIDEO if retry else None
         )
         if notice_ts:
             if self.state.lookup(context.channel, notice_ts):
                 self.client.chat_update(
                     channel=context.channel,
                     ts=notice_ts,
-                    text=f"{message}\n{HINT}",
+                    text=message,
                     blocks=blocks,
                 )
             return
         result = post(
-            self.client,
-            context.channel,
-            f"{message}\n{HINT}",
-            context.thread,
-            blocks=blocks,
+            self.client, context.channel, message, context.thread, blocks=blocks
         )
         self.state.save(
             context.channel, result["ts"], video_retry_of=source_ts if retry else None

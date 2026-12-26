@@ -70,13 +70,17 @@ class TwitterThreadTest(BotFixture):
         self.assertFalse(post["unfurl_media"] or post["unfurl_links"])
         self.assertIn("Unrolling", post["text"])
         self.assertIn("Delete", str(post["blocks"]))
+        self.assertNotIn(HINT, str(post))
         self.assertNotIn("secret", str(post))
         self.client.chat_update.assert_called_once()
         post = self.client.chat_update.call_args.kwargs
         self.assertEqual((post["channel"], post["ts"]), ("C", "reply"))
         self.assertNotIn("Unrolling", str(post))
         self.assertIn("@example", post["text"])
-        self.assertIn(HINT, post["text"])
+        self.assertNotIn(HINT, str(post))
+        self.assertFalse(post["text"].endswith("\n"))
+        self.assertEqual(post["blocks"][-2]["type"], "section")
+        self.assertIn("Delete", str(post["blocks"][-1]))
         self.assertNotIn("xnotme", post["text"])
         self.assertEqual(
             str(post["blocks"]).count("https://xnotme.com/example/status/102"), 1
@@ -348,9 +352,11 @@ class TwitterThreadTest(BotFixture):
             self.http.getresponse.side_effect = [response(tweet(102, 101)), result]
             posts = fxtwitter.read("102")
             self.assertEqual(posts, [tweet(102, 101)])
-            page = next(twitter_messages.messages(posts, "102", HINT))
+            page = next(twitter_messages.messages(posts, "102"))
             text, blocks = page.text, page.blocks
             self.assertIn("earlier posts were unavailable", text)
+            self.assertIn("earlier posts were unavailable", str(blocks))
+            self.assertNotIn(HINT, str(page))
             self.assertIn("Body 102", str(blocks))
 
     def test_context_requests_are_bounded_and_video_lookup_stays_author_only(self):
@@ -371,7 +377,7 @@ class TwitterThreadTest(BotFixture):
 
     def test_long_reply_chain_keeps_shared_post_and_byline_together(self):
         posts = [tweet(i, i - 1, author=str(i)) for i in range(1, 105)]
-        pages = list(twitter_messages.messages(posts, "104", HINT))
+        pages = list(twitter_messages.messages(posts, "104"))
         self.assertEqual(len(pages), twitter_messages.MAX_MESSAGES)
         self.assertIn("too long", pages[-1].text)
         self.assertIn("Shared post", str(pages[-1].blocks))
@@ -380,7 +386,9 @@ class TwitterThreadTest(BotFixture):
             self.assertLessEqual(len(page.blocks), 50)
             self.assertEqual(page.blocks[1]["type"], "context")
             self.assertEqual(page.blocks[-1]["type"], "actions")
-            self.assertEqual(page.blocks[-3]["text"]["type"], "plain_text")
+            body = [b for b in page.blocks if b["type"] == "section"]
+            self.assertEqual(body[-1]["text"]["type"], "plain_text")
+            self.assertNotIn(HINT, str(page))
 
     def test_preview_queue_full_and_simultaneous_clicks(self):
         self.legacy_link()
@@ -440,11 +448,26 @@ class TwitterThreadTest(BotFixture):
         self.assertIn("Unrolling", str(self.client.chat_update.call_args_list[1]))
         for edit in self.client.chat_update.call_args_list:
             self.assertEqual(edit.kwargs["ts"], "reply")
+            self.assertNotIn(HINT, str(edit.kwargs))
+            self.assertIn("Delete", str(edit.kwargs["blocks"]))
         self.assertIn(
             "Body 102", str(self.client.chat_update.call_args.kwargs["blocks"])
         )
         self.assertEqual(self.http.request.call_count, 2)
         self.assertNotIn("private", " ".join(self.state.db.iterdump()))
+
+    def test_text_only_error_keeps_hint_when_slack_rejects_buttons(self):
+        self.http.getresponse.side_effect = TimeoutError()
+        self.client.chat_update.side_effect = [
+            SlackApiError("bad", {"error": "invalid_blocks"}),
+            {"ts": "reply"},
+        ]
+        self.send(LINK)
+        notice, fallback = self.client.chat_update.call_args_list
+        self.assertIn("Delete", str(notice.kwargs["blocks"]))
+        self.assertNotIn(HINT, str(notice.kwargs))
+        self.assertEqual(fallback.kwargs["blocks"], [])
+        self.assertIn(HINT, fallback.kwargs["text"])
 
     def test_restart_preserves_unexpanded_target_and_consumes_success(self):
         with TemporaryDirectory() as d:
@@ -528,23 +551,21 @@ class TwitterThreadTest(BotFixture):
                 [b["url"] for b in buttons if "url" in b],
                 ["https://xnotme.com/example/status/102"],
             )
-            self.assertIn(HINT, page.kwargs["text"])
+            self.assertNotIn(HINT, str(page.kwargs))
             self.assertIsNotNone(self.state.lookup("C", ts))
             for block in Block.parse_all(page.kwargs["blocks"]):
                 block.validate_json()
 
     def test_single_long_post_has_one_byline_and_no_divider(self):
         body = "a" * 10000
-        (page,) = twitter_messages.messages([tweet(102, text=body)], "102", HINT)
+        (page,) = twitter_messages.messages([tweet(102, text=body)], "102")
         self.assertNotIn("divider", [b["type"] for b in page.blocks])
         self.assertEqual(str(page.blocks).count("@example"), 1)
         sections = [b["text"]["text"] for b in page.blocks if b["type"] == "section"]
         self.assertEqual("".join(sections), body)
 
     def test_very_long_post_has_bounded_slack_messages(self):
-        pages = list(
-            twitter_messages.messages([tweet(102, text="a" * 90000)], "102", HINT)
-        )
+        pages = list(twitter_messages.messages([tweet(102, text="a" * 90000)], "102"))
         self.assertEqual(len(pages), twitter_messages.MAX_MESSAGES)
         self.assertIn("too long", pages[-1].text)
         for page in pages:
@@ -643,6 +664,7 @@ class TwitterThreadTest(BotFixture):
         blocks = self.client.chat_update.call_args.kwargs["blocks"]
         self.assertNotIn("profile_images", str(blocks))
         self.assertIn("left out profile pictures", str(blocks))
+        self.assertNotIn(HINT, str(blocks))
         self.assertIn("Retrying", str(blocks))
         self.assertIn(PHOTO, str(blocks))
         self.assertIn("Body 102", str(blocks))
@@ -654,7 +676,7 @@ class TwitterThreadTest(BotFixture):
         )
         anchor["created_timestamp"] = "<!channel>"
         anchor["replying_to"]["screen_name"] = "bad|<!here>"
-        page = next(twitter_messages.messages([anchor], "102", HINT))
+        page = next(twitter_messages.messages([anchor], "102"))
         for value in ("evil.test", "<!channel>", "<!here>"):
             self.assertNotIn(value, str(page))
 

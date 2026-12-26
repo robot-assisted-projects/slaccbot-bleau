@@ -50,7 +50,7 @@ Video notices group similar problems and identify affected clips. Check the thre
 
 **Delete** or ❌ cancels a pending preview or removes one reply and cancels its queued clips. For public lookups on all three sites, the bot shares simultaneous requests for the same resource, respects **Retry-After** on rate limits and pauses for a minute if a 429 response gives no delay. Retries are manual.
 
-Each listener reply includes “react with ❌ to delete this reply”. Anyone can react with that `:x:` emoji. The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
+Anyone can react with ❌ (`:x:`) to delete a listener reply. Twitter replies with a **Delete** button omit the reaction hint. Uploaded files and plain-text replies still include it. The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
 
 Any workspace member can mention **@Slaccbot Bleau** in **#slaccbot-bleau-modifications** with a request such as “Add another publisher to the archive listener”. Use a real Slack mention. The bot acknowledges in the thread and posts the resulting draft PR link in the same channel. **Do not send secrets.** Pi sends the request and selected repository files to DeepSeek. Proposed code is public. DMs are reserved for future use and currently do nothing.
 
