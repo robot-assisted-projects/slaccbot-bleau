@@ -47,7 +47,7 @@ class ThreadsPreviewTest(BotFixture):
         reply = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual((reply["channel"], reply["thread_ts"]), ("C", "root"))
         self.assertFalse(reply["unfurl_links"] or reply["unfurl_media"])
-        self.assertIn("Loading the Threads post", reply["text"])
+        self.assertIn("Unrolling the Threads conversation", reply["text"])
         self.client.chat_update.assert_called_once()
         reply = self.client.chat_update.call_args.kwargs
         self.assertEqual(reply["ts"], "reply")

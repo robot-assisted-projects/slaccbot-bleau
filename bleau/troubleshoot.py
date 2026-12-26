@@ -38,14 +38,18 @@ Slack replies. One public lookup plus at most one extra for another author's
 continuation can miss posts. Quotes and external cards are skipped. Each
 bluesky_video record covers a distinct native clip from a displayed post.
 Threads accepts threads.com and threads.net /@handle/post/, /t/ and /share/ links.
-Only the shared public embed is available, without quotes or conversation replies.
-preview_ready means the post includes text, media_only means photos or videos
+fetching_conversation uses FxEmbed or a 30-second cache. conversation_ready
+means the shared post was available, possibly with earlier context and self-replies.
+Each lookup requests five replies. At most one follow-up checks a single author
+continuation. Branches, side conversations and quotes are skipped. If the first
+lookup fails or is rate limited, reading_embed tries the shared public post alone.
+For that fallback preview_ready means text, media_only means photos or videos
 without text, and link_only means only the embed link was available.
 For both sites the bot replaces a progress message. Delete cancels work.
 Use Retry thread for thread_unavailable or Retry preview for embed_unavailable.
 For rate_limited wait before retrying. Video rate limits stop the remaining
 downloads. partial_thread means Slack received only some pages.
-Threads photos display inline. Each Threads carousel uses one media queue slot
+Threads photos display inline. Each Threads preview uses one media queue slot
 for its videos. The worker downloads direct Meta CDN MP4s and checks size and
 video streams. Each threads_video record covers one clip. partial_media means
 the preview posted but some media was unavailable or delivery was unconfirmed.

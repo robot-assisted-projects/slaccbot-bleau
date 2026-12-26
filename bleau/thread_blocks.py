@@ -128,7 +128,7 @@ def _parts(entry):
         yield blocks, len(part)
 
 
-def pages(entries, title, source, actions, hint, *, earlier=False, branched=False):
+def pages(entries, title, source, actions, hint, *, earlier=False, final_note=""):
     """Keep posts together, including the one shared, even when the window is cut."""
     groups = [[]]
     size = used = anchor_page = 0
@@ -174,8 +174,8 @@ def pages(entries, title, source, actions, hint, *, earlier=False, branched=Fals
         if index == len(selected):
             if len(groups) > MAX_MESSAGES:
                 notes.append("This thread is too long to show in full here.")
-            if branched:
-                notes.append("An author continued in multiple branches on Bluesky.")
+            if final_note:
+                notes.append(final_note)
         footer = "\n".join([*notes, hint])
         blocks.extend([context(text(footer)), actions])
         yield Page(f"{heading} · {source}\n{footer}", blocks, clips, unavailable)

@@ -8,7 +8,14 @@ from threading import BoundedSemaphore
 
 from slack_sdk.errors import SlackApiError
 
-from . import activity, bluesky, preview_messages, threads_preview, twitter_messages
+from . import (
+    activity,
+    bluesky,
+    fxthreads,
+    preview_messages,
+    threads_preview,
+    twitter_messages,
+)
 from .changes import ApprovalRequired, draft_failure
 from .channels import Channels
 from .diagnostics import Context
@@ -95,6 +102,7 @@ class Bot:
         self.quick = Queue(3, 100)
         self.previews = Queue(2, 10)
         self.reads = {"bluesky": PublicReads(), "threads": PublicReads()}
+        self.fxthreads = fxthreads.Reader()
         self.media = Queue(1, 10)
         self.media_until = {}  # Used only by the single media worker.
         self.proposals = Queue(1, 4)
@@ -419,6 +427,13 @@ class Bot:
             if thread:
                 return preview_messages.bluesky(thread, HINT)
             return None
+        trace.step("fetching_conversation")
+        conversation = self.fxthreads.read(decision.target, active)
+        if conversation:
+            trace.step("conversation_ready")
+            return preview_messages.threads(conversation, HINT)
+        if not active():
+            return None
         trace.step("reading_embed")
         embed = threads_preview.read_post(decision.target, requests=requests)
         if embed.text:
@@ -428,7 +443,7 @@ class Bot:
         else:
             trace.step("link_only")
             return None
-        return preview_messages.threads(embed, HINT)
+        return preview_messages.threads(fxthreads.Conversation((embed,)), HINT)
 
     def _preview(self, context, ts, decision, trace):
         channel = context.channel
@@ -552,7 +567,7 @@ class Bot:
             notices.append(
                 "I couldn’t post the rest of this Bluesky thread."
                 if feature == "bluesky"
-                else "I couldn’t post the rest of this Threads gallery."
+                else "I couldn’t post the rest of this Threads preview."
             )
         if counts["unavailable"]:
             notices.append(f"Some media was unavailable in the public {name} post.")

@@ -13,6 +13,7 @@ from .threads_media import media_url
 
 HEADERS = {"User-Agent": "Slaccbot-Bleau/1.0", "Accept": "text/html"}
 MAX_HTML = 256 * 1024
+HANDLE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.]{0,63}")
 VOID = {
     "area",
     "base",
@@ -43,6 +44,9 @@ class Embed:
     date_label: str | None = None
     created: str | None = None
     alt: tuple[str, ...] = ()
+    author_id: str | None = None
+    name: str | None = None
+    created_timestamp: int | None = None
 
     @property
     def permalink(self):
@@ -235,7 +239,7 @@ class PostText(HTMLParser):
 
     def result(self, url):
         handle = self.author.strip().removeprefix("@")
-        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.]{0,63}", handle):
+        if not HANDLE.fullmatch(handle):
             handle = None
         return Embed(
             url=url,

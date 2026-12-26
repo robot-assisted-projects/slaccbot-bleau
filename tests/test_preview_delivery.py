@@ -43,7 +43,7 @@ class PreviewDeliveryTest(BotFixture):
         self.bot.previews = Mock()
         self.send(POST, thread_ts="original")
         progress = self.client.chat_postMessage.call_args.kwargs
-        self.assertIn("Loading", progress["text"])
+        self.assertIn("Unrolling", progress["text"])
         self.assertIn("Delete", str(progress["blocks"]))
         self.assertEqual(progress["thread_ts"], "original")
         self.retry("early", EMBED)

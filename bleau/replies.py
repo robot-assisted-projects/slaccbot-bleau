@@ -85,7 +85,7 @@ class Replies:
         message = {
             "twitter": "⏳ Unrolling the Twitter thread…",
             "bluesky": "⏳ Unrolling the Bluesky thread…",
-            "threads": "⏳ Loading the Threads post…",
+            "threads": "⏳ Unrolling the Threads conversation…",
         }[decision.feature]
         is_twitter = decision.feature == "twitter"
         renderer = twitter_messages if is_twitter else preview_messages

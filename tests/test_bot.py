@@ -29,6 +29,9 @@ class BotFixture(unittest.TestCase):
         self.enterContext(
             patch("bleau.fxtwitter.HTTPSConnection", side_effect=TimeoutError)
         )
+        self.fxthreads = self.enterContext(
+            patch("bleau.fxthreads.HTTPSConnection", side_effect=TimeoutError)
+        )
         self.client = Mock()
         self.client.chat_postMessage.return_value = {"ts": "reply"}
         self.client.conversations_info.return_value = {

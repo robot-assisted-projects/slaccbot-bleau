@@ -1,4 +1,4 @@
-"""Build public Bluesky conversations and individual Threads embeds."""
+"""Build public Bluesky and Threads conversations and single-post previews."""
 
 from .thread_blocks import (
     Entry,
@@ -96,11 +96,16 @@ def bluesky(thread, hint):
         actions(),
         hint,
         earlier=posts[0].parent,
-        branched=thread.branched,
+        final_note="An author continued in multiple branches on Bluesky."
+        if thread.branched
+        else "",
     )
 
 
-def threads(embed, hint):
+def _threads_entry(thread, number):
+    count = len(thread.posts)
+    embed = thread.posts[number - 1]
+    shared = number == thread.anchor + 1
     author = []
     if embed.handle:
         author.append(
@@ -108,18 +113,30 @@ def threads(embed, hint):
                 embed.permalink,
                 embed.handle,
                 avatar=embed.avatar,
-                ts=timestamp(embed.created),
+                name=embed.name,
+                ts=embed.created_timestamp or timestamp(embed.created),
                 date_label=embed.date_label,
+                number=number,
+                count=count,
+                shared=shared,
             )
         )
     else:
         author.append(context(text(f"<{embed.permalink}|View on Threads>", "mrkdwn")))
+    if number > 1:
+        parent = thread.posts[number - 2]
+        author.append(reply_to(parent.permalink, parent.handle, number - 1, number))
     media = []
     clips = {}
     label = f"Post by @{embed.handle}" if embed.handle else "View post on Threads"
+    if count > 1:
+        label = f"Post {number}/{count} by @{embed.handle}"
     for index, url in enumerate(embed.videos, 1):
-        number = f" {index}/{len(embed.videos)}" if len(embed.videos) > 1 else ""
-        clips[url] = url, f"Threads video{number} · <{embed.permalink}|{label}>"
+        suffix = f" {index}/{len(embed.videos)}" if len(embed.videos) > 1 else ""
+        clips.setdefault(
+            url.partition("?")[0] if embed.author_id else url,
+            (url, f"Threads video{suffix} · <{embed.permalink}|{label}>"),
+        )
     if clips:
         note = "Video uploads" if len(clips) == 1 else f"{len(clips)} videos upload"
         media.append(context(text(f"🎬 {note} separately in this Slack thread.")))
@@ -132,8 +149,26 @@ def threads(embed, hint):
                 "alt_text": alt or f"Threads photo {i + 1}",
             }
         )
-    entry = Entry(author, embed.text or "", media, clips, True, embed.unavailable)
-    source = f"<{embed.url}|Open embed>"
-    if embed.handle:
-        source = f"@{embed.handle} · {source}"
-    yield from pages([entry], "Post on Threads", source, actions(embed=embed.url), hint)
+    return Entry(author, embed.text or "", media, clips, shared, embed.unavailable)
+
+
+def threads(thread, hint):
+    count = len(thread.posts)
+    participants = len({post.author_id for post in thread.posts})
+    title = "Post on Threads" if count == 1 else f"🧵 Threads · {count} posts"
+    if participants > 1:
+        title = f"🧵 Threads conversation · {count} posts · {participants} participants"
+    anchor = thread.posts[thread.anchor]
+    source = f"<{anchor.url}|Open embed>"
+    if anchor.handle:
+        source = f"@{anchor.handle} · {source}"
+    entries = (_threads_entry(thread, number) for number in range(1, count + 1))
+    yield from pages(
+        entries,
+        title,
+        source,
+        actions(embed=anchor.url),
+        hint,
+        earlier=thread.earlier,
+        final_note=thread.note,
+    )

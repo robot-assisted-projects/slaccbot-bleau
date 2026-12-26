@@ -9,7 +9,7 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 | Article on a configured publisher domain | Link to the newest available archive.is snapshot. The bot drops query strings and fragments and never submits a page to be archived. |
 | Twitter or X post | The public conversation appears automatically, with inline photos and separate MP4 uploads in the same Slack thread. |
 | Public Bluesky post | The public conversation appears with author bylines, reply targets, inline photos and separate MP4 uploads. |
-| Public Threads post | A preview of the shared post with its public embed, available author details, text, photos and separate video uploads. |
+| Public Threads post | The available conversation with inline photos and separate video uploads, or a preview of the shared post if the conversation is unavailable. |
 | Supported video post | An MP4 file uploaded directly to Slack. Reddit posts must contain Reddit-hosted video. |
 
 ### Twitter and X
@@ -34,11 +34,13 @@ The bot uses [Bluesky’s cached public API](https://bsky.network/docs/rate-limi
 
 ### Threads
 
-The bot accepts `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It strips tracking parameters. A short share link needs one HEAD request to identify the post first. The bot skips unresolved shares. It then replaces **⏳ Loading the Threads post…** with the public post or an embed link and **Retry preview**.
+The bot accepts `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It strips tracking parameters. A short share link needs one HEAD request to identify the post first. The bot skips unresolved shares. It replaces **⏳ Unrolling the Threads conversation…** with the available posts, earliest first. Bylines link to each post, reply labels identify the parent and **Shared post** marks the link you pasted. **Open embed** opens the public preview.
 
-The preview uses one public embed request without cookies or credentials. It covers the shared post only. [Meta’s conversation API](https://www.postman.com/meta/threads/documentation/dht3nzz/threads-api?entity=request-34203612-74fb48b1-ad1a-480e-b200-4dcdb8126a2f) requires authorization and covers the authorized user’s own posts. Slaccbot excludes quoted posts and replies. The author’s handle links to the post and **Open embed** opens the public preview. Times without a time zone appear as supplied by Threads.
+Slaccbot sends the post shortcode to [FxEmbed’s conversation API](https://api.fxembed.com/2/openapi.json) without cookies or credentials. One request asks for earlier context and up to five replies. Only a single, clearly linked self-reply with replies of its own can trigger a second request, also limited to five replies. Slaccbot skips side conversations, quotes and additional result pages. It stops where the author’s replies branch. Public results can be incomplete. The bot reuses successful previews for 30 seconds in memory.
 
-Photos appear inline with available alt text. Long galleries split across up to four Slack messages. The media worker downloads each distinct MP4 from cdninstagram.com or fbcdn.net through the proxy. Captions link to the post. Signed media links can expire.
+If the second request fails, the first result stays visible. If the first lookup fails or FxEmbed is rate limited, the bot tries the shared post’s public Threads embed once. Each service has its own cooldown. If neither source works, the bot offers an embed link and **Retry preview**.
+
+Photos appear inline with available alt text. The bot keeps the shared post in view across up to four Slack messages. The media worker downloads distinct MP4s from displayed posts separately through the proxy, accepting only cdninstagram.com or fbcdn.net. Captions link to each source post. Signed media links can expire.
 
 ### Preview controls and limits
 
