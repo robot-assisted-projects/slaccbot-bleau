@@ -64,7 +64,7 @@ def video_site(url: SplitResult) -> str | None:
         "clips.twitch.tv": r"/[\w-]+",
         "twitch.tv": r"/(?:videos/\d+|[\w-]+/clip/[\w-]+)",
         "facebook.com": r"/(?:[^/]+/videos/\d+|reel/\d+|share/[vr]/[\w-]+)",
-        "video.twimg.com": r"/.+\.mp4",
+        "video.twimg.com": r"/.+\.(?i:mp4)$",
     }
     if host in patterns and re.match(patterns[host] + r"(?:/|$)", path, re.ASCII):
         return "reddit" if host.endswith(("reddit.com", "redd.it")) else host

@@ -13,7 +13,9 @@ A Slack Socket Mode bot with independent channel listeners and an optional, revi
 
 For Twitter/X posts, Slaccbot adds 🧵 (`:thread:`) to its own link reply. Only a member’s reaction starts the lookup. You can also add 🧵 manually if the bot couldn’t add it. Slaccbot sends numeric post IDs to [FxTwitter](https://docs.fxembed.com/api/twitter/operations/2threadid/) and posts the author’s connected public posts in order, with photos when available. It links to videos on X. Several people can click without creating duplicate copies.
 
-For Twitter/X post links, Slaccbot also adds 📺 (`:tv:`) to its link reply. A member’s reaction fetches the public thread from FxTwitter, extracts distinct direct MP4s hosted on video.twimg.com and uploads each clip to the same Slack thread. The media worker downloads those MP4s through the proxy without yt-dlp’s generic extractor, rechecks HTTPS and video.twimg.com, applies the 500 MB limit and 10-minute download limit, and verifies a video stream with ffprobe. If no videos are found, the media queue is full or some downloads fail, the bot reports this in the original thread. When only some clips succeed, remove and re-add 📺 to retry only the failed clips. Uploaded clips are tracked across restarts so retries and duplicate reactions do not upload them again. After all clips succeed, further reactions are ignored.
+For Twitter/X post links, Slaccbot also adds 📺 (`:tv:`) to its link reply. A member’s reaction fetches the public thread from FxTwitter, extracts distinct direct MP4s hosted on video.twimg.com and uploads each clip to the same Slack thread. The media worker downloads those MP4s through the proxy without yt-dlp’s generic extractor, rechecks HTTPS and video.twimg.com, applies the 500 MB limit and 10-minute download limit, and verifies a video stream with ffprobe. If no videos are found, the media queue is full or some downloads fail, the bot reports this in the original thread. Remove and re-add 📺 to retry failed clips from the original list. A shorter response on retry leaves missing clips pending. Refreshed query parameters do not cause duplicate uploads. After all clips succeed, further reactions are ignored.
+
+If Slack loses the final upload confirmation, check the thread and remove and re-add 📺. Slaccbot checks the saved file ID in the original channel and thread. It holds that clip until it can confirm the share, even across restarts. Other failed clips can still retry.
 
 FxTwitter can return incomplete threads. Private or deleted posts may be unavailable. If the lookup fails, remove and re-add your reaction to retry. Longer threads split across up to four Slack replies, each with its own ❌ control. The Slack copy is a snapshot and does not follow later edits or deletions on X.
 
@@ -52,7 +54,7 @@ Queries exclude records exactly 24 hours after arrival. Startup and a once-per-m
 
 For a pending 🧵 action, the bot keeps the Twitter post ID, Slack reply and parent identifiers, and public reporting flag across restarts. It removes that mapping after posting the expansion or deleting the link reply with ❌. It stores no tweet text or images in SQLite.
 
-For a pending 📺 action, the bot keeps the Twitter post ID, Slack reply and parent identifiers, and one-way hashes of uploaded video URLs across restarts until all clips succeed or the link reply is deleted with ❌. It stores no tweet text, video URLs or media in SQLite.
+For a pending 📺 action, the bot keeps the Twitter post ID, Slack reply and parent identifiers, and one-way hashes of the original clip paths, completion status and Slack file IDs awaiting confirmation. These records survive restarts until all clips succeed or the link reply is deleted with ❌. It stores no tweet text, video URLs or media in SQLite.
 
 The Compose stack disables Docker's separate container logs. Use `docker compose exec bot python -m bleau.status` for a read-only summary grouped by feature, outcome and reason, with last occurrence in UTC and count. Use `docker compose ps` for container state.
 
@@ -74,7 +76,7 @@ The helper writes individual Compose secret files inside a private, Git-ignored 
 
 ### Slack permissions
 
-The manifest uses bot scopes only. Channels and private groups provide message events and channel metadata. The bot also uses public channel joining, chat posting and deletion, file uploads and deletion, and DM events. It uses `reactions:write` to add 🧵 and `reactions:read` for member reactions. It recognizes mentions in ordinary channel message events to avoid double processing.
+The manifest uses bot scopes only. Channels and private groups provide message events and channel metadata. The bot also uses public channel joining, chat posting and deletion, file uploads and deletion, and DM events. It uses `reactions:write` to add 🧵 and `reactions:read` for member reactions. It uses `files:read` to [check uncertain video shares](https://docs.slack.dev/reference/methods/files.info/) by file ID. It recognizes mentions in ordinary channel message events to avoid double processing.
 
 The following extra permissions are reserved for future features. Granting a scope authorizes the bot to use it now, even before a feature is written. Register any new slash commands or events separately in the manifest.
 
@@ -83,7 +85,6 @@ The following extra permissions are reserved for future features. Granting a sco
 | `app_mentions:read`, `commands` | Dedicated mention events, shortcuts and slash commands |
 | `im:read`, `im:write` | Inspect DM conversation metadata and open DMs |
 | `users:read`, `emoji:read` | Look up workspace profiles and custom emoji |
-| `files:read` | Read files in conversations the app can access |
 | `pins:read`, `bookmarks:read` | Retrieve pins and channel bookmarks |
 
 ## Enable Pi for change proposals and troubleshooting

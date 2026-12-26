@@ -1,5 +1,7 @@
 """Extract direct MP4 URLs from FxTwitter thread media."""
 
+import hashlib
+
 from .links import parse
 
 HOST = "video.twimg.com"
@@ -22,9 +24,14 @@ def video_url(raw):
     return url.geturl()
 
 
-def urls(posts):
-    result = []
-    seen = set()
+def clip_id(url):
+    # The CDN can refresh query parameters between requests. Only the
+    # validated path identifies the clip, but downloads need the full URL.
+    return hashlib.sha256(url.partition("?")[0].encode()).hexdigest()
+
+
+def clips(posts):
+    result = {}
     for post in posts:
         if not isinstance(post, dict):
             continue
@@ -37,7 +44,6 @@ def urls(posts):
         for video in videos:
             raw = video.get("url") if isinstance(video, dict) else video
             url = video_url(raw)
-            if url and url not in seen:
-                seen.add(url)
-                result.append(url)
+            if url:
+                result.setdefault(clip_id(url), url)
     return result

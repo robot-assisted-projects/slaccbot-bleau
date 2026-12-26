@@ -8,7 +8,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, call, patch
 
-from bleau import fxtwitter, twitter_videos
+from slack_sdk.errors import SlackApiError
+
+from bleau import twitter_videos
 from bleau.diagnostics import Context
 from bleau.links import parse, video_site
 from bleau.listeners import video as video_listener
@@ -109,7 +111,7 @@ class TwitterVideoTest(BotFixture):
             {"files": [{"id": file_id}]} for file_id in ids
         ]
 
-    def tv(self, key="click", **extra):
+    def tv(self, key="click", user="member"):
         self.send(
             "",
             key,
@@ -117,8 +119,16 @@ class TwitterVideoTest(BotFixture):
             reaction="tv",
             item=ITEM,
             item_user="BOT",
-            user="member",
-            **extra,
+            user=user,
+        )
+
+    def assert_partial_progress(self):
+        self.assertEqual(
+            self.state.twitter_tv_progress("C", "reply"),
+            [
+                (twitter_videos.clip_id(VIDEO1), None, 0),
+                (twitter_videos.clip_id(VIDEO2), None, 1),
+            ],
         )
 
     def test_tv_reaction_downloads_each_thread_video(self):
@@ -241,21 +251,22 @@ class TwitterVideoTest(BotFixture):
             self.send(LINK, thread_ts="root")
             self.tv("first")
             self.assertIsNotNone(self.state.lookup("C", "reply"))
-            self.assertTrue(self.state.twitter_tv_done("C", "reply", VIDEO2))
-            self.assertFalse(self.state.twitter_tv_done("C", "reply", VIDEO1))
+            self.assert_partial_progress()
             notice = self.client.chat_postMessage.call_args_list[1].kwargs
             self.assertEqual(notice["thread_ts"], "root")
             self.assertIn("1 of 2", notice["text"])
             self.assertIn("re-add", notice["text"])
             self.assertIn(HINT, notice["text"])
             self.tv("retry", user="member")
-            self.tv("duplicate", user="member")
+            self.tv("duplicate", user="another")
         self.assertEqual(factory.call_count, 3)
         self.assertEqual(cdn.call_count, 3)
         self.assertEqual(probe.call_count, 2)
         self.assertEqual(self.http.getresponse.call_count, 2)
         self.assertEqual(self.client.files_completeUploadExternal.call_count, 2)
-        self.assertEqual(self.connection.send.call_args_list, [call(b"two"), call(b"one")])
+        self.assertEqual(
+            self.connection.send.call_args_list, [call(b"two"), call(b"one")]
+        )
         self.assertTrue(failed.request_args[1].endswith("one.mp4?tag=12"))
         self.assertTrue(second.request_args[1].endswith("two.mp4"))
         self.assertTrue(retry.request_args[1].endswith("one.mp4?tag=12"))
@@ -290,14 +301,13 @@ class TwitterVideoTest(BotFixture):
                 self.send(LINK, thread_ts="root")
                 self.tv("first")
                 self.assertIsNotNone(self.state.lookup("C", "reply"))
-                self.assertTrue(self.state.twitter_tv_done("C", "reply", VIDEO2))
-                self.assertFalse(self.state.twitter_tv_done("C", "reply", VIDEO1))
+                self.assert_partial_progress()
                 state.db.close()
                 reopened = State(path)
                 self.bot.state = self.bot.replies.state = self.state = reopened
                 try:
                     self.tv("retry", user="member")
-                    self.tv("duplicate", user="member")
+                    self.tv("duplicate", user="another")
                     self.assertEqual(
                         fetch.call_args_list,
                         [call(VIDEO1), call(VIDEO2), call(VIDEO1)],
@@ -309,6 +319,151 @@ class TwitterVideoTest(BotFixture):
                     self.assertEqual(self.http.getresponse.call_count, 2)
                 finally:
                     reopened.db.close()
+
+    def test_changed_queries_and_incomplete_retries_keep_original_clips(self):
+        refreshed = VIDEO1.replace("tag=12", "tag=99")
+        second = VIDEO2 + "?token=private"
+        new_clip = VIDEO2.replace("two.mp4", "later.mp4")
+        self.http.getresponse.side_effect = [
+            response(tweet(102, [VIDEO1, refreshed, VIDEO2])),
+            response(tweet(102, [second])),
+            response(tweet(102)),
+            response(tweet(102, [new_clip, second, refreshed])),
+        ]
+        self.upload_ids("F2", "F1")
+        self.send(LINK, thread_ts="root")
+        self.client.chat_postMessage.return_value = {"ts": "notice"}
+        with patch(
+            "bleau.replies.fetch_video",
+            side_effect=[
+                MediaFailure("timeout"),
+                video_stream(b"2"),
+                video_stream(b"1"),
+            ],
+        ) as fetch:
+            for key in ("first", "short", "empty"):
+                self.tv(key)
+                self.assert_partial_progress()
+                self.assertIn(
+                    "1 of 2", self.client.chat_postMessage.call_args.kwargs["text"]
+                )
+            self.assertNotIn("video.twimg.com/", "".join(self.state.db.iterdump()))
+            self.tv("complete")
+            self.tv("duplicate")
+        self.assertEqual(
+            fetch.call_args_list, [call(VIDEO1), call(VIDEO2), call(refreshed)]
+        )
+        self.assertEqual(self.client.files_completeUploadExternal.call_count, 2)
+        self.assertIsNone(self.state.claim_twitter_tv("C", "reply"))
+
+    @staticmethod
+    def shared(file="F1", channel="C", thread="root"):
+        entry = {"thread_ts": thread, "ts": "shared"}
+        return {"file": {"id": file, "shares": {"private": {channel: [entry]}}}}
+
+    def test_lost_confirmation_survives_restart_and_checks_exact_share(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = Path(directory) / "state.sqlite"
+        self.state = self.bot.state = self.bot.replies.state = State(path)
+        self.addCleanup(self.state.db.close)
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
+        self.send(LINK, thread_ts="root")
+        self.client.chat_postMessage.return_value = {"ts": "notice"}
+        self.client.files_completeUploadExternal.side_effect = TimeoutError()
+        with patch(
+            "bleau.replies.fetch_video", return_value=video_stream(b"1")
+        ) as fetch:
+            self.tv("first")
+            self.assertIn(
+                "unconfirmed", self.client.chat_postMessage.call_args.kwargs["text"]
+            )
+            self.state.db.close()
+            self.state = self.bot.state = self.bot.replies.state = State(path)
+            self.addCleanup(self.state.db.close)
+            self.client.files_info.side_effect = [
+                TimeoutError(),
+                {"file": {"id": "F1"}},
+                self.shared(file="other"),
+                self.shared(channel="D"),
+                self.shared(thread="another"),
+                self.shared(),
+            ]
+            for i in range(5):
+                self.tv(f"ambiguous-{i}")
+                self.assertIsNone(self.state.lookup(file="F1"))
+                self.assertIn(
+                    "unconfirmed", self.client.chat_postMessage.call_args.kwargs["text"]
+                )
+            self.tv("confirmed")
+            self.tv("again")
+        self.assertEqual(self.state.lookup(file="F1"), ("C", "shared", "F1"))
+        self.assertIsNone(self.state.claim_twitter_tv("C", "reply"))
+        self.assertEqual(self.client.files_info.call_args_list, [call(file="F1")] * 6)
+        self.client.files_completeUploadExternal.assert_called_once()
+        self.client.files_getUploadURLExternal.assert_called_once()
+        fetch.assert_called_once_with(VIDEO1)
+
+    def test_confirmed_rejection_retries_while_unconfirmed_clip_is_held(self):
+        self.http.getresponse.side_effect = [
+            response(tweet(102, [VIDEO1, VIDEO2])),
+            response(tweet(102, [VIDEO1, VIDEO2])),
+        ]
+        self.send(LINK, thread_ts="root")
+        self.client.chat_postMessage.return_value = {"ts": "notice"}
+        self.upload_ids("F1", "F2", "F3")
+        self.client.files_completeUploadExternal.side_effect = [
+            TimeoutError(),
+            SlackApiError("rejected", {"ok": False, "error": "ratelimited"}),
+            {"files": [{"id": "F3"}]},
+        ]
+        self.client.files_info.return_value = {"file": {"id": "F1", "shares": {}}}
+        with patch(
+            "bleau.replies.fetch_video", side_effect=lambda url: video_stream(b"v")
+        ) as fetch:
+            self.tv("first")
+            self.tv("second")
+        self.assertEqual(
+            fetch.call_args_list, [call(VIDEO1), call(VIDEO2), call(VIDEO2)]
+        )
+        self.client.files_info.assert_called_once_with(file="F1")
+        self.assertEqual(
+            self.state.twitter_tv_progress("C", "reply"),
+            [
+                (twitter_videos.clip_id(VIDEO1), "F1", 0),
+                (twitter_videos.clip_id(VIDEO2), None, 1),
+            ],
+        )
+        self.state.forget("C", "reply", None)
+        self.assertEqual(self.state.twitter_tv_progress("C", "reply"), [])
+
+    def test_failed_ticket_save_prevents_final_share(self):
+        self.send(LINK, thread_ts="root")
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
+        with (
+            patch("bleau.replies.fetch_video", return_value=video_stream(b"1")),
+            patch.object(self.state, "twitter_tv_sharing", side_effect=OSError()),
+        ):
+            self.tv("first")
+        self.client.files_completeUploadExternal.assert_not_called()
+        self.assertEqual(
+            self.state.twitter_tv_progress("C", "reply"),
+            [(twitter_videos.clip_id(VIDEO1), None, 0)],
+        )
+
+    def test_local_save_failure_after_share_does_not_trigger_reupload(self):
+        self.send(LINK, thread_ts="root")
+        self.client.chat_postMessage.return_value = {"ts": "notice"}
+        self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
+        self.client.files_info.return_value = self.shared()
+        with patch(
+            "bleau.replies.fetch_video", return_value=video_stream(b"1")
+        ) as fetch:
+            with patch.object(self.bot.replies, "_save_upload", side_effect=OSError()):
+                self.tv("first")
+            self.tv("second")
+        fetch.assert_called_once_with(VIDEO1)
+        self.client.files_completeUploadExternal.assert_called_once()
+        self.assertEqual(self.state.lookup(file="F1"), ("C", "shared", "F1"))
 
     def test_tv_and_thread_claims_are_independent(self):
         state = State(":memory:")
@@ -341,12 +496,19 @@ class TwitterVideoExtractionTest(BotFixture):
             },
             {"media": {"videos": [{"url": "https://evil.test/a.mp4"}]}},
         ]
-        self.assertEqual(twitter_videos.urls(posts), [VIDEO1, VIDEO2])
+        self.assertEqual(list(twitter_videos.clips(posts).values()), [VIDEO1, VIDEO2])
 
     def test_direct_twitter_video_is_for_worker_not_normal_listener(self):
         url = parse(VIDEO1)
         self.assertEqual(video_site(url), "video.twimg.com")
         self.assertIsNone(video_listener.match(url, {}))
+
+    def test_bot_and_worker_agree_on_mp4_extension(self):
+        from workers.threads_video import twitter_video_url
+
+        url = VIDEO1.replace(".mp4", ".MP4")
+        self.assertEqual(twitter_videos.video_url(url), url)
+        self.assertEqual(twitter_video_url(url), url)
 
 
 class TwitterMediaWorkerTest(unittest.TestCase):
@@ -355,7 +517,9 @@ class TwitterMediaWorkerTest(unittest.TestCase):
             tmp = Path(directory)
             cdn = FakeCDNConnection(FakeResponse(data=b"clip"))
             with (
-                patch("workers.threads_video.HTTPSConnection", return_value=cdn) as https,
+                patch(
+                    "workers.threads_video.HTTPSConnection", return_value=cdn
+                ) as https,
                 patch(
                     "workers.media.run",
                     return_value=b'{"streams":[{"codec_type":"video","width":12,"height":12}]}',

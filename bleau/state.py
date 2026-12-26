@@ -1,6 +1,5 @@
 """Slack bookkeeping and bounded diagnostic history in a per-workspace database."""
 
-import hashlib
 import sqlite3
 import threading
 import time
@@ -37,7 +36,7 @@ class State:
                 FOREIGN KEY(channel,ts) REFERENCES replies(channel,ts) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS twitter_tv_progress (
-                channel TEXT, ts TEXT, video TEXT,
+                channel TEXT, ts TEXT, video TEXT, file TEXT, done INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(channel,ts,video),
                 FOREIGN KEY(channel,ts) REFERENCES twitter_tv_links(channel,ts) ON DELETE CASCADE
             );
@@ -102,11 +101,28 @@ class State:
             self.db.execute(f"INSERT INTO {table} VALUES (?,?)", (user, now))
             return True
 
-    def save(self, channel, ts=None, file=None, *, twitter=None, expanded_from=None):
+    def save(
+        self,
+        channel,
+        ts=None,
+        file=None,
+        *,
+        twitter=None,
+        expanded_from=None,
+        tv_clip=None,
+    ):
         with self.lock, self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO replies VALUES (?,?,?)", (channel, ts, file)
             )
+            if tv_clip:
+                # Keep the deletion record and confirmed progress together.
+                source_ts, clip = tv_clip
+                self.db.execute(
+                    "UPDATE twitter_tv_progress SET done=1, file=NULL "
+                    "WHERE channel=? AND ts=? AND video=? AND file=?",
+                    (channel, source_ts, clip, file),
+                )
             if twitter:
                 context, post_id = twitter
                 values = (channel, ts, context.thread, context.public, post_id)
@@ -166,30 +182,34 @@ class State:
         with self.lock:
             self.expanding_tv.discard((channel, ts))
 
-    @staticmethod
-    def _video_digest(url):
-        return hashlib.sha256(url.encode("utf-8")).hexdigest()
-
-    def twitter_tv_done(self, channel, ts, url):
-        with self.lock:
-            return (
-                self.db.execute(
-                    "SELECT 1 FROM twitter_tv_progress "
-                    "WHERE channel=? AND ts=? AND video=?",
-                    (channel, ts, self._video_digest(url)),
-                ).fetchone()
-                is not None
-            )
-
-    def mark_twitter_tv(self, channel, ts, url):
-        digest = self._video_digest(url)
+    def twitter_tv_progress(self, channel, ts, clips=()):
+        """Freeze the first set of clip IDs. Never persist a CDN URL."""
+        query = (
+            "SELECT video, file, done FROM twitter_tv_progress "
+            "WHERE channel=? AND ts=? ORDER BY rowid"
+        )
         with self.lock, self.db:
-            self.db.execute(
-                "INSERT OR IGNORE INTO twitter_tv_progress "
-                "SELECT ?,?,? WHERE EXISTS ("
-                "SELECT 1 FROM twitter_tv_links WHERE channel=? AND ts=?)",
-                (channel, ts, digest, channel, ts),
+            rows = self.db.execute(query, (channel, ts)).fetchall()
+            if not rows and clips:
+                self.db.executemany(
+                    "INSERT INTO twitter_tv_progress (channel, ts, video) "
+                    "SELECT channel, ts, ? FROM twitter_tv_links WHERE channel=? AND ts=?",
+                    ((clip, channel, ts) for clip in clips),
+                )
+                rows = self.db.execute(query, (channel, ts)).fetchall()
+            return rows
+
+    def twitter_tv_sharing(self, channel, ts, clip, file_id):
+        """Persist Slack's ticket before sharing, even if the response is lost."""
+        with self.lock, self.db:
+            updated = self.db.execute(
+                "UPDATE twitter_tv_progress SET file=? "
+                "WHERE channel=? AND ts=? AND video=? AND done=0 "
+                "AND (file IS NULL OR ? IS NULL)",
+                (file_id, channel, ts, clip, file_id),
             )
+            if not updated.rowcount:
+                raise RuntimeError("clip no longer pending")
 
     def lookup(self, channel=None, ts=None, file=None):
         with self.lock:
