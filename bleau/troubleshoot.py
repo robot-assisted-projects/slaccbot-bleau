@@ -47,6 +47,15 @@ For that fallback preview_ready means text, media_only means photos or videos
 without text, and link_only means only the embed link was available.
 For both sites the bot replaces a progress message. Delete cancels work.
 Use Retry thread for thread_unavailable or Retry preview for embed_unavailable.
+On Twitter, Bluesky and Threads, in-thread notices explain failed lookups,
+missing context, queue limits, unavailable media and failed video delivery.
+lookup_issue or lookup_issues records the public lookup failure. context_issue
+means an extra lookup failed. conversation_issue explains a Threads embed
+fallback. A successful preview can still lack replies. notice_failed means
+the bot couldn't deliver an explanation. A timeout can improve on retry.
+Permissions, access restrictions and file limits must change first. Check
+the thread before sharing a link again after an uncertain upload. On Bluesky
+and Threads this repeats the preview and can duplicate successful uploads.
 For rate_limited wait before retrying. Video rate limits stop the remaining
 downloads. partial_thread means Slack received only some pages.
 Threads photos display inline. Each Threads preview uses one media queue slot
@@ -55,8 +64,8 @@ video streams. Each threads_video record covers one clip. partial_media means
 the preview posted but some media was unavailable or delivery was unconfirmed.
 Check the individual clips and images_failed. queue_full can leave only the preview.
 A successful reply does not guarantee the post is public or still available.
-threads_share_unresolved means no post
-address could be obtained from the share link. Video requires a supported individual
+threads_share_unresolved means no post address could be obtained from the
+share link. Check share_issue and suggest the direct post link. Video requires a supported individual
 post URL (YouTube, Instagram, TikTok, native Reddit video, Vimeo, Dailymotion,
 Streamable, Twitch clips/videos, Facebook). No generic websites or playlists.
 One media worker runs yt-dlp for at most {DOWNLOAD_LIMIT}s, no cookies or login, excludes

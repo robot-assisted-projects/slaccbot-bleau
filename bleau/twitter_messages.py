@@ -3,9 +3,8 @@
 import re
 
 from . import twitter_videos
-from .diagnosis import CAUSES, STAGES
 from .fxtwitter import HANDLE, parent_id
-from .media_limits import MAX_BYTES, MAX_SIZE_LABEL, SLACK_GB
+from .preview_errors import twitter_context
 from .thread_blocks import MAX_MESSAGES as MAX_MESSAGES
 from .thread_blocks import (
     Entry,
@@ -22,114 +21,6 @@ PHOTO = re.compile(
     r"https://pbs\.twimg\.com/media/[a-zA-Z0-9_-]{1,128}\.(?:jpg|png|jpeg|gif)"
     r"(?:\?name=(?:orig|large|medium|small))?"
 )
-
-VIDEO_ERRORS = {
-    "rate_limited": "X is temporarily limiting video downloads.",
-    "login_required": "X requires a login to download this video.",
-    "access_denied": "X denied access to the video file.",
-    "timeout": "The video download from X timed out.",
-    "no_video": "The MP4 from X has no playable video track.",
-    "format_unavailable": "X didn’t return an MP4 video.",
-    "download_failed": "I couldn’t download a complete MP4 from X.",
-    "no_output": "The download from X produced no video file.",
-    "validation_failed": "I couldn’t verify that the downloaded MP4 is playable.",
-    "media_worker_failed": "The video downloader failed before the Slack upload started.",
-    "clip_missing": "FxTwitter didn’t return the original video on this retry.",
-    "share_unconfirmed": "I couldn’t verify that Slack posted the video in this thread.",
-    "slack_not_in_channel": "Slack says I’m not a member of this channel.",
-    "slack_thread_not_found": "Slack couldn’t find the thread for this upload.",
-    "slack_missing_scope": "Slack says I’m missing a required file permission.",
-}
-RETRYABLE = {
-    "rate_limited",
-    "timeout",
-    "download_failed",
-    "no_output",
-    "no_video",
-    "media_worker_failed",
-    "clip_missing",
-    "socket_timeout",
-    "transfer_deadline",
-    "connection_failed",
-    "media_stream_failed",
-    "slack_rate_limited",
-    "slack_ratelimited",
-    "slack_service_unavailable",
-    "slack_internal_error",
-}
-
-
-def _video_error(reason, metrics):
-    if reason == "too_large":
-        size = metrics.get("file_bytes")
-        # Avoid displaying the same rounded size as the limit for a small overage.
-        if size and round(size / SLACK_GB, 2) > MAX_BYTES / SLACK_GB:
-            return f"The Twitter video is {size / SLACK_GB:,.2f} GB, over Slack’s {MAX_SIZE_LABEL} limit."
-        return f"The Twitter video exceeds Slack’s {MAX_SIZE_LABEL} limit."
-    if reason in VIDEO_ERRORS:
-        return VIDEO_ERRORS[reason]
-    status = metrics.get("http_status")
-    if status == 429 or reason in {"slack_rate_limited", "slack_ratelimited"}:
-        return "Slack is temporarily limiting file uploads."
-    if status == 413 or reason in {
-        "slack_file_too_large",
-        "slack_too_large",
-        "slack_file_upload_size_restricted",
-    }:
-        return "Slack rejected the video because of its file size."
-    if reason in {"slack_storage_limit_reached", "slack_file_upload_quota_exceeded"}:
-        return "The Slack workspace has reached its file storage or upload limit."
-    if reason in {
-        "slack_file_uploads_disabled",
-        "slack_file_uploads_except_images_disabled",
-        "slack_file_type_not_allowed",
-        "slack_blocked_file_type",
-    }:
-        return "This Slack workspace restricts video uploads."
-    if reason in {
-        "slack_no_permission",
-        "slack_access_denied",
-        "slack_posting_to_channel_denied",
-    }:
-        return "Slack denied permission to post the video here."
-    if reason == "reply_tracking_failed":
-        return "Slack posted the video, but I couldn’t save its confirmation."
-    if stage := STAGES.get(metrics.get("failed_stage")):
-        if reason == "socket_timeout":
-            return f"I timed out while {stage}."
-        if type(status) is int and 400 <= status < 600:
-            return f"Slack returned HTTP {status} while I was {stage}."
-        if reason in CAUSES and reason != "unexpected_upload_error":
-            return CAUSES[reason]
-        return f"The video upload failed while I was {stage}."
-    return "I couldn’t finish processing the Twitter video."
-
-
-def video_notice(total, issues):
-    """One bounded message for the original thread, even for long video lists."""
-    pending = any(held for _, _, _, held in issues)
-    lines = []
-    if total > 1:
-        action = "confirm" if pending else "post"
-        lines.append(f"I couldn’t {action} {len(issues)} of {total} Twitter videos.")
-    # Show distinct causes even if several clips failed the same way.
-    causes = {}
-    for index, reason, metrics, _ in issues:
-        causes.setdefault(_video_error(reason, metrics), []).append(index)
-    for explanation, indexes in list(causes.items())[:3]:
-        if len(indexes) > 1:
-            lines.append(f"{len(indexes)} videos — {explanation}")
-        elif total > 1:
-            lines.append(f"Video {indexes[0]} — {explanation}")
-        else:
-            lines.append(explanation)
-    retry = any(not held and reason in RETRYABLE for _, reason, _, held in issues)
-    if pending:
-        lines.append(
-            "Retrying checks unconfirmed uploads before sending anything again."
-        )
-    return "\n".join(lines), pending or retry
-
 
 AVATAR = re.compile(
     r"https://pbs\.twimg\.com/(?:profile_images/[0-9]{1,20}|sticky/default_profile_images)"
@@ -219,7 +110,7 @@ def _media(post, number, clips):
         yield section(f"<https://x.com/i/status/{post['id']}|{label}>", "mrkdwn")
 
 
-def messages(posts, post_id, hint, *, upload_videos=True):
+def messages(posts, post_id, hint, *, upload_videos=True, issues=()):
     """Keep each post together and reserve space for the header, hint and buttons."""
     positions = {
         p["id"]: (i, p["author"]["screen_name"]) for i, p in enumerate(posts, 1)
@@ -236,16 +127,40 @@ def messages(posts, post_id, hint, *, upload_videos=True):
     for number, post in enumerate(posts, 1):
         shared = post["id"] == post_id
         clips = twitter_videos.labeled(post, number) if upload_videos else {}
+        media = list(_media(post, number, clips))
+        raw = post.get("media")
+        missing = 0
+        if isinstance(raw, dict):
+            photos = raw.get("photos")
+            if isinstance(photos, list):
+                missing += len(photos) - sum(
+                    block["type"] == "image" for block in media
+                )
+            videos = raw.get("videos")
+            if upload_videos and isinstance(videos, list):
+                missing += sum(
+                    not twitter_videos.video_url(
+                        item.get("url") if isinstance(item, dict) else item
+                    )
+                    for item in videos
+                )
         entries.append(
             Entry(
                 list(_byline(post, number, count, shared, positions)),
                 post["text"],
-                list(_media(post, number, clips)),
+                media,
                 clips,
                 shared,
+                missing,
             )
         )
     source = f"@{handle} · <https://x.com{post_path}|View on X>"
     yield from pages(
-        entries, title, source, actions(post_path), hint, earlier=parent_id(posts[0])
+        entries,
+        title,
+        source,
+        actions(post_path),
+        hint,
+        earlier=parent_id(posts[0]),
+        final_note=twitter_context(issues),
     )

@@ -167,13 +167,21 @@ class PreviewDeliveryTest(BotFixture):
             response(429, location="45"),
             response(),
         ]
-        self.client.chat_postMessage.side_effect = [{"ts": "reply"}, {"ts": "other"}]
+        self.client.chat_postMessage.side_effect = [
+            {"ts": "reply"},
+            {"ts": "share"},
+            {"ts": "other"},
+        ]
         with patch("bleau.preview_http.time.monotonic", return_value=10) as clock:
             self.send(POST)
             self.assertEqual(
                 self.state.history.local("C")["recent"][0]["reason"], "rate_limited"
             )
             self.send("https://threads.net/share/token/", "share")
+            warning = self.client.chat_postMessage.call_args.kwargs["text"]
+            self.assertIn("rate limit", warning)
+            self.assertIn("direct post link", warning)
+            self.assertNotIn("token", warning)
             self.send(LINK + "one", "bsky")
             self.bsky.request.assert_called_once()
             clock.return_value = 54

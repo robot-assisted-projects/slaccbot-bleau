@@ -337,7 +337,8 @@ class TwitterVideoTest(BotFixture):
         self.client.chat_postMessage.assert_called_once_with(
             channel="C",
             thread_ts="root",
-            text=f"The Twitter video is 1.25 GB, over Slack’s 1 GB limit.\n{HINT}",
+            text="The Twitter video is 1.25 GB, over Slack’s 1 GB limit. "
+            f"Retrying the same file won’t help. Use a smaller video.\n{HINT}",
             unfurl_links=False,
             unfurl_media=False,
             blocks=ANY,

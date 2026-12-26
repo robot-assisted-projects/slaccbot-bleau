@@ -108,6 +108,12 @@ def without_images(blocks, *, photos=False, photo_links=True):
             yield block
 
 
+def note_on_page(blocks, note):
+    """Add a short notice to the existing footer without using another block."""
+    footer = blocks[-2]
+    blocks[-2] = context(text(note), *footer["elements"])
+
+
 def _parts(entry):
     body = entry.body.strip()
     for start in range(0, max(1, len(body)), PAGE_CHARS):
@@ -170,10 +176,14 @@ def pages(entries, title, source, actions, hint, *, earlier=False, final_note=""
                     clips[key] = video
         notes = []
         if index == 1 and earlier:
-            notes.append("Some earlier posts were unavailable.")
+            notes.append(
+                "Some earlier posts were unavailable. Check the original before retrying. Hidden or deleted posts won’t appear."
+            )
         if index == len(selected):
             if len(groups) > MAX_MESSAGES:
-                notes.append("This thread is too long to show in full here.")
+                notes.append(
+                    "This thread is too long to show in full here. Open the original for the rest. Retrying won’t extend the four-message limit."
+                )
             if final_note:
                 notes.append(final_note)
         footer = "\n".join([*notes, hint])

@@ -3,12 +3,12 @@
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPSConnection
 from urllib.parse import urljoin, urlsplit
 
 from .links import parse
 from .listeners.threads import HOST, SHARE, embed
-from .preview_http import PublicReads
+from .preview_http import PublicReads, ReadFailure
 from .threads_media import media_url
 
 HEADERS = {"User-Agent": "Slaccbot-Bleau/1.0", "Accept": "text/html"}
@@ -262,15 +262,15 @@ def is_share(url):
 def resolve_share(url, requests):
     # Inspect a single redirect. Only a recognized post can produce an embed.
     try:
-        status, location = requests.request(
+        location = requests.fetch(
             HTTPSConnection, HOST, 5, "HEAD", urlsplit(url).path, HEADERS
         )
-        if status in (301, 302, 303, 307, 308):
-            dest = parse(urljoin(url, location or ""))
-            if dest and dest.scheme == "https":
-                return embed(dest)
-    except (OSError, HTTPException, ValueError):
-        return None
+        dest = parse(urljoin(url, location or ""))
+        if dest and dest.scheme == "https" and (target := embed(dest)):
+            return target
+    except ValueError:
+        pass
+    raise ReadFailure("invalid_share")
 
 
 def read_post(url, *, requests=None):
@@ -278,10 +278,8 @@ def read_post(url, *, requests=None):
     requests = requests or PublicReads()
     if is_share(url):
         url = resolve_share(url, requests)
-        if not url:
-            return None
     try:
-        _, html = requests.request(
+        html = requests.fetch(
             HTTPSConnection, HOST, 5, "GET", urlsplit(url).path, HEADERS, MAX_HTML
         )
         if html:
@@ -289,16 +287,17 @@ def read_post(url, *, requests=None):
             post.feed(html.decode("utf-8"))
             post.close()
             return post.result(url)
-    except (OSError, HTTPException, ValueError):
-        pass
+    except ValueError:
+        raise ReadFailure("invalid_response") from None
     return Embed(url)
 
 
 def read(url):
     """Return the public embed link even when a text preview is unavailable."""
-    embed_post = read_post(url)
-    if not embed_post:
-        return None, None
+    try:
+        embed_post = read_post(url)
+    except ReadFailure:
+        return (None if is_share(url) else url), None
     text = embed_post.text
     if text and embed_post.handle:
         text = f"@{embed_post.handle}\n{text}"[:3000]

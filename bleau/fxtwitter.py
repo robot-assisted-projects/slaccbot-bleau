@@ -1,9 +1,9 @@
 """Read a public reply chain and its authors' threads from FxTwitter."""
 
-import json
 import re
-from contextlib import closing
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPSConnection
+
+from .preview_http import PublicReads, ReadFailure, check_status
 
 HEADERS = {"User-Agent": "Slaccbot-Bleau/1.0", "Accept": "application/json"}
 MAX_BYTES = 2 * 1024 * 1024
@@ -28,26 +28,26 @@ def _valid(post):
     )
 
 
-def _page(post_id):
+def _page(post_id, requests):
     if not ID.fullmatch(post_id):
-        return None
-    try:
-        with closing(HTTPSConnection("api.fxtwitter.com", timeout=6)) as client:
-            client.request("GET", f"/2/thread/{post_id}", headers=HEADERS)
-            with client.getresponse() as response:
-                if response.status != 200:
-                    return None
-                data = response.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
-            return None
-        doc = json.loads(data)
-    except (HTTPException, OSError, ValueError, RecursionError):
-        return None
-    if not isinstance(doc, dict) or doc.get("code") != 200:
-        return None
+        raise ReadFailure("wrong_post")
+    doc = requests.json(
+        HTTPSConnection,
+        "api.fxtwitter.com",
+        6,
+        f"/2/thread/{post_id}",
+        HEADERS,
+        MAX_BYTES,
+    )
+    check_status(doc.get("code"))
     anchor = doc.get("status")
-    if not _valid(anchor) or anchor["id"] != post_id:
-        return None
+    if not _valid(anchor):
+        author = anchor.get("author") if isinstance(anchor, dict) else None
+        if isinstance(author, dict) and author.get("protected"):
+            raise ReadFailure("access_denied")
+        raise ReadFailure("invalid_response" if anchor else "unavailable")
+    if anchor["id"] != post_id:
+        raise ReadFailure("wrong_post")
     posts = doc.get("thread")
     return [anchor, *(posts if isinstance(posts, list) else [])]
 
@@ -81,7 +81,8 @@ def _threads(posts, post_id):
     for thread in threads:
         while len(next_ids := children.get(thread[-1]["id"], [])) == 1:
             thread.append(posts[next_ids[0]])
-    return threads
+    branched = any(len(children.get(t[-1]["id"], [])) > 1 for t in threads)
+    return threads, branched
 
 
 def _cursors(threads, include_context):
@@ -102,26 +103,37 @@ def _cursors(threads, include_context):
             yield parent_id(thread[0])
 
 
-def read(post_id, *, include_context=True):
+def read(post_id, *, include_context=True, requests=None, issues=None):
     """Bound the entire conversation to four requests, including gap filling."""
+    requests = requests or PublicReads()
+    if issues is None:
+        issues = []
     posts = {}
     seen = set()
     cursor = post_id
     threads = []
+    branched = False
     for _ in range(4):
         seen.add(cursor)
-        page = _page(cursor)
-        if page and (
-            cursor not in posts
-            or page[0]["author"]["id"] == posts[cursor]["author"]["id"]
-        ):
+        try:
+            page = _page(cursor, requests)
+            if (
+                cursor in posts
+                and page[0]["author"]["id"] != posts[cursor]["author"]["id"]
+            ):
+                raise ReadFailure("wrong_post")
+        except ReadFailure as exc:
+            issues.append(exc.reason)
+            if exc.reason == "rate_limited" or requests.limited():
+                break
+        else:
             author_id = posts.get(post_id, page[0])["author"]["id"]
             for post in page:
                 if _valid(post) and (
                     include_context or post["author"]["id"] == author_id
                 ):
                     posts.setdefault(post["id"], post)
-            threads = _threads(posts, post_id)
+            threads, branched = _threads(posts, post_id)
         if not threads:
             break
         cursor = next(
@@ -129,4 +141,8 @@ def read(post_id, *, include_context=True):
         )
         if not cursor:
             break
+    else:
+        issues.append("lookup_limit")
+    if branched:
+        issues.append("branched")
     return [post for thread in threads for post in thread]

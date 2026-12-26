@@ -1,5 +1,6 @@
 """Build public Bluesky and Threads conversations and single-post previews."""
 
+from .preview_errors import lookup
 from .thread_blocks import (
     Entry,
     button,
@@ -88,6 +89,15 @@ def bluesky(thread, hint):
             Entry(author, post.text[:3000], media, clips, shared, post.unavailable)
         )
 
+    notes = []
+    if thread.branched:
+        notes.append(
+            "An author continued in multiple branches on Bluesky. Open the post to choose a branch. Retrying won’t select one."
+        )
+    if thread.issue:
+        notes.append(
+            f"I couldn’t check for more replies. {lookup('Bluesky', thread.issue)}"
+        )
     source = f"@{anchor.handle} · <{anchor.url}|View on Bluesky>"
     yield from pages(
         entries,
@@ -96,9 +106,7 @@ def bluesky(thread, hint):
         actions(),
         hint,
         earlier=posts[0].parent,
-        final_note="An author continued in multiple branches on Bluesky."
-        if thread.branched
-        else "",
+        final_note=" ".join(notes),
     )
 
 
@@ -170,5 +178,7 @@ def threads(thread, hint):
         actions(embed=anchor.url),
         hint,
         earlier=thread.earlier,
-        final_note=thread.note,
+        final_note=f"{thread.note} {lookup('FxEmbed', thread.issue)}"
+        if thread.issue
+        else thread.note,
     )

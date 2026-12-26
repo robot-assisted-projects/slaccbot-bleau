@@ -12,15 +12,17 @@ from . import (
     activity,
     bluesky,
     fxthreads,
+    preview_errors,
     preview_messages,
     threads_preview,
     twitter_messages,
+    video_errors,
 )
 from .changes import ApprovalRequired, draft_failure
 from .channels import Channels
 from .diagnostics import Context
 from .listeners import Decision, decisions, twitter
-from .preview_http import PublicReads, RateLimited
+from .preview_http import PublicReads, ReadFailure
 from .replies import HINT, Replies, post
 from .services import MediaFailure
 from .troubleshoot import Troubleshooter
@@ -101,6 +103,7 @@ class Bot:
         self.replies = Replies(client, state, bot_id)
         self.quick = Queue(3, 100)
         self.previews = Queue(2, 10)
+        self.notices = Queue(1, 10)
         self.reads = {"bluesky": PublicReads(), "threads": PublicReads()}
         self.fxthreads = fxthreads.Reader()
         self.media = Queue(1, 10)
@@ -186,7 +189,36 @@ class Bot:
                 queue = self.previews
             trace.step("queued")
             if not queue.submit(self.deliver, context, decision, trace):
-                trace.step("rejected", "failed", "queue_full")
+                if decision.feature in preview_errors.NAMES:
+                    self._busy(context, decision, trace)
+                else:
+                    trace.step("rejected", "failed", "queue_full")
+
+    def _busy(self, context, decision, trace, ts=None):
+        """Report rejected work without blocking Socket Mode or fetching a link."""
+        trace.step("rejected", "failed", "queue_full")
+        if not self.notices.submit(self._busy_notice, context, decision, trace, ts):
+            if ts:
+                self.state.release_expansion(context.channel, ts)
+            trace.step("notice_failed", "failed", "queue_full")
+
+    def _busy_notice(self, context, decision, trace, ts):
+        try:
+            if ts:
+                self.replies.preview_failure(
+                    context, ts, decision, preview_errors.QUEUE_FULL
+                )
+            else:
+                name = preview_errors.NAMES[decision.feature]
+                self.replies.media_notice(
+                    context,
+                    f"I couldn’t start the {name} preview. {preview_errors.QUEUE_FULL}",
+                )
+        except Exception:
+            trace.step("notice_failed", "failed", "queue_full")
+        finally:
+            if ts:
+                self.state.release_expansion(context.channel, ts)
 
     def handle_action(self, payload, envelope_id):
         """Bind actions to recorded messages, never to a user-supplied target."""
@@ -247,8 +279,7 @@ class Bot:
                 if not self.quick.submit(
                     self.start_preview, context, decision, trace, ts
                 ):
-                    self.state.release_expansion(channel, ts)
-                    trace.step("rejected", "failed", "queue_full")
+                    self._busy(context, decision, trace, ts)
         elif self.twitter_allowed(channel, user):
             if action == twitter_messages.RETRY_THREAD:
                 self.request_twitter_thread(channel, ts, retry=True)
@@ -285,13 +316,14 @@ class Bot:
     def request_twitter_thread(self, channel, ts, *, retry=False):
         if source := self.state.claim_twitter(channel, ts):
             context, post_id = source
+            decision = Decision("twitter", "x.com", post_id)
             trace = self.state.history.start(context, "twitter_thread", "x.com")
             trace.step("queued")
             if retry:
                 accepted = self.quick.submit(
                     self.start_preview,
                     context,
-                    Decision("twitter", "x.com", post_id),
+                    decision,
                     trace,
                     ts,
                 )
@@ -301,8 +333,9 @@ class Bot:
                     self.replies.twitter_thread, context, ts, post_id, trace
                 )
             if not accepted:
-                self.state.release_expansion(channel, ts)
-                trace.step("rejected", "failed", "queue_full")
+                if not retry:
+                    self.state.release_expansion(channel, ts)
+                self._busy(context, decision, trace, ts if retry else None)
 
     def start_preview(self, context, decision, trace, ts=None):
         """Show progress in the quick pool before waiting for a preview worker."""
@@ -345,7 +378,7 @@ class Bot:
                     context,
                     ts,
                     decision,
-                    "The preview queue is full. Please try again later.",
+                    preview_errors.QUEUE_FULL,
                 )
         except Exception as exc:
             if (
@@ -358,6 +391,18 @@ class Bot:
                 return
             if trace.stage in ("unrolling", "preview_queued"):
                 trace.step("stopped", "failed", "reply_failed")
+                try:
+                    if ts:
+                        self.replies.preview_failure(
+                            context, ts, decision, preview_errors.slack_failure(exc)
+                        )
+                    else:
+                        self.replies.media_notice(
+                            context,
+                            f"I couldn’t start the preview. {preview_errors.slack_failure(exc)}",
+                        )
+                except Exception:
+                    trace.step("notice_failed", "failed", "reply_failed")
             raise
         finally:
             if ts and not handed_off:
@@ -403,11 +448,20 @@ class Bot:
                     url = threads_preview.resolve_share(
                         decision.target, self.reads["threads"]
                     )
-                except RateLimited:
-                    trace.step("stopped", "failed", "rate_limited")
-                    return
-                if not url:
-                    trace.step("stopped", "failed", "threads_share_unresolved")
+                except ReadFailure as exc:
+                    reason = (
+                        "rate_limited"
+                        if exc.reason == "rate_limited"
+                        else "threads_share_unresolved"
+                    )
+                    trace.metrics["share_issue"] = exc.reason
+                    trace.step("stopped", "failed", reason)
+                    try:
+                        self.replies.media_notice(
+                            context, preview_errors.share_failure(exc.reason)
+                        )
+                    except Exception:
+                        trace.step("notice_failed", "failed", reason)
                     return
                 decision = Decision("threads", decision.site, url)
             return self.start_preview(context, decision, trace)
@@ -425,25 +479,43 @@ class Bot:
             trace.step("fetching_thread")
             thread = bluesky.read(decision.target, requests=requests, active=active)
             if thread:
+                if thread.issue:
+                    trace.metrics["context_issue"] = thread.issue
                 return preview_messages.bluesky(thread, HINT)
-            return None
+            raise ReadFailure("unavailable")
         trace.step("fetching_conversation")
-        conversation = self.fxthreads.read(decision.target, active)
-        if conversation:
+        try:
+            conversation = self.fxthreads.read(decision.target, active)
+        except ReadFailure as exc:
+            trace.metrics["conversation_issue"] = exc.reason
+        else:
+            if not conversation:
+                return None
+            if conversation.issue:
+                trace.metrics["context_issue"] = conversation.issue
             trace.step("conversation_ready")
             return preview_messages.threads(conversation, HINT)
         if not active():
             return None
         trace.step("reading_embed")
-        embed = threads_preview.read_post(decision.target, requests=requests)
+        try:
+            embed = threads_preview.read_post(decision.target, requests=requests)
+        except ReadFailure:
+            trace.step("link_only")
+            raise
         if embed.text:
             trace.step("preview_ready")
         elif embed.images or embed.videos:
             trace.step("media_only")
         else:
             trace.step("link_only")
-            return None
-        return preview_messages.threads(fxthreads.Conversation((embed,)), HINT)
+            raise ReadFailure("unavailable")
+        fallback = fxthreads.Conversation(
+            (embed,),
+            note="Showing only the shared Threads post from its public embed.",
+            issue=trace.metrics["conversation_issue"],
+        )
+        return preview_messages.threads(fallback, HINT)
 
     def _preview(self, context, ts, decision, trace):
         channel = context.channel
@@ -465,22 +537,39 @@ class Bot:
                         trace,
                         photo_links=decision.feature == "bluesky",
                     )
-            except RateLimited:
-                reason, message = (
-                    "rate_limited",
-                    "The site is limiting previews. Please retry later.",
+            except ReadFailure as exc:
+                reason = (
+                    "rate_limited"
+                    if exc.reason == "rate_limited"
+                    else (
+                        "thread_unavailable"
+                        if decision.feature == "bluesky"
+                        else "embed_unavailable"
+                    )
                 )
+                trace.metrics["lookup_issue"] = exc.reason
+                if decision.feature == "bluesky":
+                    message = preview_errors.lookup("Bluesky", exc.reason)
+                else:
+                    primary = preview_errors.lookup(
+                        "FxEmbed", trace.metrics["conversation_issue"]
+                    )
+                    message = f"I couldn’t unroll this Threads conversation. {primary}\n{preview_errors.lookup('The Threads embed', exc.reason)}"
             except SlackApiError as exc:
                 if exc.response["error"] == "message_not_found":
                     self.state.forget(channel, ts, None)
                     trace.step("stopped", "skipped", "source_deleted")
                     return
-                reason, message = "reply_failed", "Slack couldn’t display this preview."
-            except Exception:
+                reason, message = "reply_failed", preview_errors.slack_failure(exc)
+            except Exception as exc:
                 reason = (
                     "reply_failed" if trace.stage == "posting" else "listener_failed"
                 )
-                message = "I couldn’t finish this preview."
+                message = (
+                    preview_errors.slack_failure(exc)
+                    if reason == "reply_failed"
+                    else "I couldn’t process this preview. Retrying later may help."
+                )
             else:
                 if pages is not None:
                     if clips is None:
@@ -488,16 +577,8 @@ class Bot:
                     else:
                         self._queue_videos(context, decision, clips, ts, trace)
                     return
-                if decision.feature == "bluesky":
-                    reason, message = (
-                        "thread_unavailable",
-                        "I couldn’t read this public Bluesky thread.",
-                    )
-                else:
-                    reason, message = (
-                        "embed_unavailable",
-                        "I couldn’t preview this public Threads post.",
-                    )
+                trace.step("stopped", "skipped", "source_deleted")
+                return
             if not active():
                 trace.step("stopped", "skipped", "source_deleted")
                 return
@@ -527,67 +608,80 @@ class Bot:
 
     def _preview_videos(self, context, decision, clips, reply_id, trace):
         feature = decision.feature
+        issues = []
         for index, clip in enumerate(clips, 1):
             if not self.state.lookup(context.channel, clip.source_ts):
                 trace.metrics.setdefault("videos_cancelled", 0)
                 trace.metrics["videos_cancelled"] += 1
                 continue
             # The Bluesky extractor makes its own AppView request per video.
-            if self.media_until.get(feature, 0) > time.monotonic() or (
-                feature == "bluesky" and self.reads[feature].limited()
-            ):
+            if self.media_until.get(feature, 0) > time.monotonic():
                 trace.metrics["media_limited"] = True
+                break
+            if feature == "bluesky" and self.reads[feature].limited():
+                trace.metrics["media_limited"] = True
+                trace.metrics["media_pause"] = self.reads[feature].cooldown
                 break
             child = self.state.history.start(context, f"{feature}_video", decision.site)
             child.metrics["video_index"] = index
-            if self._video(
+            reason = self._video(
                 context,
                 clip.url,
                 child,
                 preview=feature,
                 caption=clip.caption,
-            ):
+            )
+            if not reason:
                 trace.metrics["videos_uploaded"] += 1
                 trace.progress()
-            elif self.media_until.get(feature, 0) > time.monotonic():
+            elif reason == "rate_limited":
                 trace.metrics["media_limited"] = True
                 break
-        self._finish_preview(context, feature, reply_id, trace)
+            else:
+                issues.append((index, reason, child.metrics, False))
+        self._finish_preview(context, feature, reply_id, trace, issues=issues)
 
-    def _finish_preview(self, context, feature, reply_id, trace, *, queue_full=False):
+    def _finish_preview(
+        self, context, feature, reply_id, trace, *, queue_full=False, issues=()
+    ):
         counts = trace.metrics
         requested = counts["videos_requested"] - counts.get("videos_cancelled", 0)
-        if counts.get("videos_cancelled") and not requested:
+        if (counts.get("videos_cancelled") and not requested) or (
+            counts.get("pages_posted", 1) == 1
+            and not self.state.lookup(context.channel, reply_id)
+        ):
             trace.step("stopped", "skipped", "source_deleted")
             return
-        missing = requested - counts["videos_uploaded"]
-        name = "Bluesky" if feature == "bluesky" else "Threads"
+        name = preview_errors.NAMES[feature]
         notices = []
         if counts.get("partial_thread"):
             notices.append(
-                "I couldn’t post the rest of this Bluesky thread."
-                if feature == "bluesky"
-                else "I couldn’t post the rest of this Threads preview."
+                f"I couldn’t post the rest of this {name} thread. "
+                + preview_errors.SLACK_FAILURES[counts["page_issue"]]
             )
         if counts["unavailable"]:
-            notices.append(f"Some media was unavailable in the public {name} post.")
+            notices.append(preview_errors.unavailable_media(name))
         if counts["images_failed"]:
-            notices.append(f"Slack couldn't display some {name} photos.")
+            notices.append(
+                preview_errors.image_failure(name, links=feature == "bluesky")
+            )
         if queue_full:
             notices.append(
-                f"The video queue is full, so I couldn't upload the {name} videos."
+                f"The video queue is full, so I couldn't upload the {name} videos. Sharing the link again later may help."
             )
         elif counts.get("media_limited"):
-            notices.append(
-                f"{name} is rate limiting downloads, so I stopped requesting videos."
-            )
-        elif missing:
-            videos = (
-                f"the {name} video"
-                if requested == 1
-                else f"{missing} of {requested} {name} videos"
-            )
-            notices.append(f"I couldn't confirm delivery of {videos}.")
+            if counts.get("media_pause") == "service_unavailable":
+                notices.append(
+                    "Bluesky reported a service error, so I paused video downloads. Retrying later may help."
+                )
+            else:
+                notices.append(
+                    f"{name} is rate limiting downloads, so I stopped requesting videos. Wait for the limit to clear before retrying."
+                )
+        if issues:
+            attempted = len(issues) + counts["videos_uploaded"]
+            message, _ = video_errors.video_notice(name, attempted, issues)
+            notices.append(message)
         if not notices:
             trace.step("posted", "success", reply_id=reply_id)
             return
@@ -596,11 +690,12 @@ class Bot:
             reason = "partial_thread"
         trace.step("incomplete", "failed", reason, reply_id=reply_id)
         try:
-            self.replies.media_notice(context, " ".join(notices))
+            self.replies.media_notice(context, "\n".join(notices))
         except Exception:
             trace.step("notice_failed", "failed", reason, reply_id=reply_id)
 
     def _video(self, context, url, trace, *, preview=None, caption=""):
+        """Return a safe failure code for the preview's combined notice."""
         try:
             reply_id = self.replies.video(
                 context.channel,
@@ -612,8 +707,12 @@ class Bot:
             )
         except UploadFailed as exc:
             trace.metrics["failed_stage"] = trace.stage
-            trace.step("stopped", "failed", str(exc))
+            reason = str(exc)
+            trace.step("stopped", "failed", reason)
         except MediaFailure as exc:
+            reason = exc.reason
+            if exc.file_bytes is not None:
+                trace.metrics["file_bytes"] = exc.file_bytes
             if preview and exc.reason == "rate_limited":
                 self.media_until[preview] = time.monotonic() + 60
             outcome = (
@@ -631,8 +730,8 @@ class Bot:
             logger.error("Video delivery failed (%s)", type(exc).__name__)
         else:
             trace.step("posted", "success", reply_id=reply_id)
-            return True
-        return False
+            return None
+        return reason
 
     def direct_message(self, event):
         """Reserved for future DM features. Never dispatch channel listeners here."""

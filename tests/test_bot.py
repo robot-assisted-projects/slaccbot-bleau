@@ -57,7 +57,7 @@ class BotFixture(unittest.TestCase):
             self.client, self.state, self.settings, "team", "BOT", self.github
         )
         self.bot.quick = self.bot.media = self.bot.proposals = Synchronous()
-        self.bot.previews = Synchronous()
+        self.bot.previews = self.bot.notices = Synchronous()
         self.bot.support.queue = Synchronous()
 
     def click(self, action, ts="reply", event_id="click", **changes):
@@ -92,7 +92,9 @@ class BotTest(BotFixture):
                 "<https://twitter.com/slug/status/4?a=1&amp;b=2|Twitter> https://x.com/slug/status/4?s=other",
                 thread_ts="root",
             )
-        read.assert_called_once_with("4")
+        read.assert_called_once_with(
+            "4", requests=self.bot.replies.twitter_reads, issues=[]
+        )
         self.client.chat_postMessage.assert_called_once()
         reply = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual((reply["channel"], reply["thread_ts"]), ("C", "root"))

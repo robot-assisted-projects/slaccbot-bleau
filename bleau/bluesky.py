@@ -1,13 +1,12 @@
 """Read a bounded public Bluesky thread and its connected author threads."""
 
-import json
 import re
 from dataclasses import dataclass
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPSConnection
 from urllib.parse import unquote, urlencode, urlsplit
 
 from .links import BSKY_DID, BSKY_HANDLE, BSKY_KEY, bluesky_post
-from .preview_http import PublicReads, RateLimited
+from .preview_http import PublicReads, ReadFailure
 
 HEADERS = {"User-Agent": "Slaccbot-Bleau/1.0", "Accept": "application/json"}
 MAX_BYTES = 4 * 1024 * 1024
@@ -51,6 +50,7 @@ class Thread:
     posts: list[Post]
     anchor: int
     branched: bool
+    issue: str = ""
 
 
 def _obj(value):
@@ -157,20 +157,25 @@ def _post(node):
 
 def _fetch(requests, uri, depth, height, limit):
     query = urlencode({"uri": uri, "depth": depth, "parentHeight": height})
-    try:
-        _, data = requests.request(
-            HTTPSConnection,
-            "public.api.bsky.app",
-            8,
-            "GET",
-            f"/xrpc/app.bsky.feed.getPostThread?{query}",
-            HEADERS,
-            limit,
-        )
-        if data:
-            return _obj(json.loads(data)).get("thread")
-    except (OSError, HTTPException, ValueError, RecursionError):
-        return None
+    doc = requests.json(
+        HTTPSConnection,
+        "public.api.bsky.app",
+        8,
+        f"/xrpc/app.bsky.feed.getPostThread?{query}",
+        HEADERS,
+        limit,
+    )
+    node = _obj(doc.get("thread"))
+    if node.get("$type") == "app.bsky.feed.defs#notFoundPost":
+        raise ReadFailure("not_found")
+    view = _obj(node.get("post"))
+    if (
+        node.get("$type") == "app.bsky.feed.defs#blockedPost"
+        or _hidden(view)
+        or _hidden(_obj(view.get("author")))
+    ):
+        raise ReadFailure("access_denied")
+    return node
 
 
 def _append_self_replies(posts, cursor, seen, depth):
@@ -196,8 +201,10 @@ def _append_self_replies(posts, cursor, seen, depth):
 
 def _chain(node, actor, key, requests, active):
     anchor = _post(node)
-    if not anchor or anchor.key != key or actor not in (anchor.did, anchor.handle):
-        return None
+    if not anchor:
+        raise ReadFailure("invalid_response")
+    if anchor.key != key or actor not in (anchor.did, anchor.handle):
+        raise ReadFailure("wrong_post")
     path = [(anchor, node)]
     seen = {anchor.uri}
     cursor = node
@@ -211,6 +218,7 @@ def _chain(node, actor, key, requests, active):
 
     # Ancestors normally omit their other replies. At most once, check the
     # nearest change of author where another reply is known to exist.
+    issue = ""
     for i in range(1, len(path)):
         post, cursor = path[i]
         count = cursor["post"].get("replyCount")
@@ -225,7 +233,8 @@ def _chain(node, actor, key, requests, active):
             break
         try:
             extra = _fetch(requests, post.uri, CONTEXT_DEPTH, 0, MAX_BYTES // 4)
-        except RateLimited:
+        except ReadFailure as exc:
+            issue = exc.reason
             break  # Keep the original path even if extra context is unavailable.
         if (
             (same := _post(extra))
@@ -234,6 +243,8 @@ def _chain(node, actor, key, requests, active):
             and (extra["post"].get("cid") == cursor["post"].get("cid"))
         ):
             path[i] = post, extra
+        else:
+            issue = "wrong_post" if same else "invalid_response"
         break
 
     posts = []
@@ -246,7 +257,7 @@ def _chain(node, actor, key, requests, active):
             branched |= _append_self_replies(posts, cursor, seen, DEPTH)
         elif post.did != path[i - 1][0].did:
             branched |= _append_self_replies(posts, cursor, seen, CONTEXT_DEPTH)
-    return Thread(posts, index, branched)
+    return Thread(posts, index, branched, issue)
 
 
 def read(target, *, requests=None, active=None):

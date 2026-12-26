@@ -34,17 +34,21 @@ The bot uses [Bluesky’s cached public API](https://bsky.network/docs/rate-limi
 
 ### Threads
 
-The bot accepts `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It strips tracking parameters. A short share link needs one HEAD request to identify the post first. The bot skips unresolved shares. It replaces **⏳ Unrolling the Threads conversation…** with the available posts, earliest first. Bylines link to each post, reply labels identify the parent and **Shared post** marks the link you pasted. **Open embed** opens the public preview.
+The bot accepts `/@handle/post/…`, `/t/…` and `/share/…` links on threads.com and threads.net. It strips tracking parameters. A short share link needs one HEAD request to identify the post first. If that fails, the bot explains why and suggests a direct post link without repeating the share token or redirect destination. It replaces **⏳ Unrolling the Threads conversation…** with the available posts, earliest first. Bylines link to each post, reply labels identify the parent and **Shared post** marks the link you pasted. **Open embed** opens the public preview.
 
 Slaccbot sends the post shortcode to [FxEmbed’s conversation API](https://api.fxembed.com/2/openapi.json) without cookies or credentials. One request asks for earlier context and up to five replies. Only a single, clearly linked self-reply with replies of its own can trigger a second request, also limited to five replies. Slaccbot skips side conversations, quotes and additional result pages. It stops where the author’s replies branch. Public results can be incomplete. The bot reuses successful previews for 30 seconds in memory.
 
-If the second request fails, the first result stays visible. If the first lookup fails or FxEmbed is rate limited, the bot tries the shared post’s public Threads embed once. Each service has its own cooldown. If neither source works, the bot offers an embed link and **Retry preview**.
+If the second request fails, the first result stays visible with a note about the missing replies. If the first lookup fails or FxEmbed is rate limited, the bot tries the shared post’s public Threads embed once and explains why only that post is shown. Each service has its own cooldown. If neither source works, the bot explains both failures and offers an embed link and **Retry preview**.
 
 Photos appear inline with available alt text. The bot keeps the shared post in view across up to four Slack messages. The media worker downloads distinct MP4s from displayed posts separately through the proxy, accepting only cdninstagram.com or fbcdn.net. Captions link to each source post. Signed media links can expire.
 
 ### Preview controls and limits
 
-For both Bluesky and Threads, **Delete** or ❌ cancels a pending preview or removes one reply and cancels its queued clips. The bot shares simultaneous requests for the same resource, respects **Retry-After** on rate limits and pauses for a minute if a 429 response gives no delay. Retries are manual. A video download rate limit stops the remaining clips and pauses new downloads from that service for a minute. Other video failures leave the preview in place while the bot tries the remaining clips and reports missing media. Videos follow the usual 1 GB limit and ffprobe checks.
+Twitter, Bluesky and Threads explain failures in the original Slack thread. A failed lookup normally replaces the progress message. A partial result keeps the available posts and explains what is missing. A timeout or a busy queue may clear on its own. For rate limits, wait before retrying. Restricted posts, file size limits and missing Slack permissions usually require a change before retrying will help. If Slack can’t accept a notice or the notification queue is full, the failure is recorded in diagnostics.
+
+Video notices group similar problems and identify affected clips. Check the thread before retrying an upload that Slack hasn’t confirmed. **Retry videos** on Twitter checks previous uploads. On Bluesky and Threads, sharing the link again starts a new preview and can duplicate successful uploads. A download rate limit on either site stops the remaining clips and pauses downloads from that service for a minute. Other video failures leave the preview in place while the bot tries the remaining clips. Videos follow the usual 1 GB limit and ffprobe checks.
+
+**Delete** or ❌ cancels a pending preview or removes one reply and cancels its queued clips. For public lookups on all three sites, the bot shares simultaneous requests for the same resource, respects **Retry-After** on rate limits and pauses for a minute if a 429 response gives no delay. Retries are manual.
 
 Each listener reply includes “react with ❌ to delete this reply”. Anyone can react with that `:x:` emoji. The bot only deletes messages and files it recorded as listener replies. PR announcements and user messages are excluded.
 

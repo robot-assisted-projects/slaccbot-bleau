@@ -368,6 +368,10 @@ class ThreadsMediaTest(BotFixture):
         notice = self.client.chat_postMessage.call_args.kwargs
         self.assertEqual(notice["thread_ts"], "root")
         self.assertIn("2 of 3", notice["text"])
+        self.assertIn("1 GB limit", notice["text"])
+        self.assertIn("smaller video", notice["text"])
+        self.assertIn("restricts video uploads", notice["text"])
+        self.assertIn("admin", notice["text"])
         self.assertNotIn("secret", " ".join(self.state.db.iterdump()))
 
     def test_full_media_queue_keeps_preview_and_warns(self):

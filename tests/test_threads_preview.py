@@ -152,7 +152,9 @@ class ThreadsPreviewTest(BotFixture):
         )
         self.assertIn(EMBED, self.client.chat_update.call_args.kwargs["text"])
 
-    def test_bad_share_destinations_are_never_followed_or_posted(self):
+    def test_bad_share_explains_next_step_without_following_or_exposing_destination(
+        self,
+    ):
         for i, redirect in enumerate(
             [
                 response(302, location="https://threads.com.evil.test/@user/post/abc"),
@@ -170,7 +172,23 @@ class ThreadsPreviewTest(BotFixture):
                 self.state.history.local("C")["recent"][0]["reason"],
                 "threads_share_unresolved",
             )
-        self.client.chat_postMessage.assert_not_called()
+            notice = self.client.chat_postMessage.call_args.kwargs
+            self.assertEqual(notice["thread_ts"], "parent")
+            self.assertIn("direct", notice["text"])
+            self.assertIn("Retrying", notice["text"])
+            for value in (
+                "xyz",
+                "other.test",
+                "evil.test",
+                "https://",
+                "/login",
+                "/share",
+            ):
+                self.assertNotIn(value, str(notice))
+        self.assertEqual(self.client.chat_postMessage.call_count, 6)
+        self.assertIn("timed out", notice["text"])
+        self.assertNotIn("xyz", " ".join(self.state.db.iterdump()))
+        self.fxthreads.assert_not_called()
 
     def test_fallback_link_when_text_is_missing(self):
         for i, result in enumerate(

@@ -255,7 +255,14 @@ class TwitterThreadTest(BotFixture):
         self.assertNotIn("<!channel>", msg["text"])
         self.assertFalse(self.state.history.workspace(["C"])["groups"])
         recent = self.state.history.local("C", "parent")["recent"][0]
-        self.assertEqual((recent["feature"], recent["outcome"]), ("twitter", "success"))
+        self.assertEqual(
+            (recent["feature"], recent["reason"]), ("twitter", "partial_media")
+        )
+        self.assertEqual(recent["unavailable"], 2)
+        warning = self.client.chat_postMessage.call_args.kwargs["text"]
+        self.assertIn("unavailable", warning)
+        self.assertIn("Retrying", warning)
+        self.assertNotIn("evil.test", warning)
         for value in ("secret", "Body 101", "example", "https://", "<!channel>"):
             self.assertNotIn(value, " ".join(self.state.db.iterdump()))
 
@@ -635,6 +642,8 @@ class TwitterThreadTest(BotFixture):
         self.send(LINK)
         blocks = self.client.chat_update.call_args.kwargs["blocks"]
         self.assertNotIn("profile_images", str(blocks))
+        self.assertIn("left out profile pictures", str(blocks))
+        self.assertIn("Retrying", str(blocks))
         self.assertIn(PHOTO, str(blocks))
         self.assertIn("Body 102", str(blocks))
 

@@ -1,15 +1,14 @@
 """Bounded public Threads conversations from FxEmbed's Atmosphere API."""
 
-import json
 import re
 import time
 from dataclasses import dataclass
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPSConnection
 from itertools import pairwise
 from threading import Lock
 
 from .listeners.threads import HOST
-from .preview_http import PublicReads, RateLimited
+from .preview_http import PublicReads, ReadFailure, check_status
 from .threads_media import media_url
 from .threads_preview import HANDLE, Embed
 
@@ -31,6 +30,7 @@ class Conversation:
     anchor: int = 0
     earlier: bool = False
     note: str = ""
+    issue: str = ""
 
 
 def _items(value):
@@ -186,30 +186,29 @@ class Reader:
         self.cache = {}
 
     def _fetch(self, code):
-        try:
-            _, body = self.requests.request(
-                HTTPSConnection,
-                "api.fxembed.com",
-                10,
-                "GET",
-                f"/2/threads/conversation/{code}?count={REPLY_COUNT}",
-                HEADERS,
-                MAX_BYTES,
-            )
-            if not body:
-                return None
-            doc = json.loads(body)
-        except (RateLimited, HTTPException, OSError, ValueError, RecursionError):
-            return None
-        if not isinstance(doc, dict) or doc.get("code") != 200:
-            return None
+        doc = self.requests.json(
+            HTTPSConnection,
+            "api.fxembed.com",
+            10,
+            f"/2/threads/conversation/{code}?count={REPLY_COUNT}",
+            HEADERS,
+            MAX_BYTES,
+        )
+        check_status(doc.get("code"))
         focal = doc.get("status")
-        if (
-            isinstance(focal, dict)
-            and focal.get("id") == code
-            and (post := _post(focal))
-        ):
-            return doc, post
+        if isinstance(focal, dict):
+            if focal.get("id") != code:
+                raise ReadFailure("wrong_post")
+            author = focal.get("author")
+            if isinstance(author, dict) and (
+                author.get("protected") or author.get("is_private")
+            ):
+                raise ReadFailure("access_denied")
+            if focal.get("type") == "tombstone":
+                raise ReadFailure("unavailable")
+            if post := _post(focal):
+                return doc, post
+        raise ReadFailure("invalid_response")
 
     def read(self, target, active):
         match = TARGET.fullmatch(target)
@@ -221,21 +220,20 @@ class Reader:
             self.cache = {k: v for k, v in self.cache.items() if v[0] > now}
             if code in self.cache:
                 return self.cache[code][1]
-        first = self._fetch(code)
-        if not first or not active():
+        doc, anchor = self._fetch(code)
+        if not active():
             return None
-        doc, anchor = first
         seen = {anchor.url}
         posts, earlier = _ancestors(doc, seen)
         index = len(posts)
         posts.append(anchor)
-        note = ""
+        issue = note = ""
         # One page of direct replies per lookup. Never walk cursors, quoted
         # posts, or other people's replies. A failed second read keeps page one.
         for lookup in range(2):
             matches = _continuation(doc, anchor, seen)
             if len(matches) > 1:
-                note = "The author continued in multiple branches on Threads."
+                note = "The author continued in multiple branches on Threads. Open the post to choose a branch. Retrying won’t select one."
                 break
             if not matches:
                 break
@@ -246,22 +244,25 @@ class Reader:
             if type(count) is not int or count <= 0:
                 break
             if lookup or not active():
-                note = "More replies may be available on Threads."
+                note = "More replies may be available on Threads. Retrying won’t extend the two-request limit."
                 break
-            extra = self._fetch(row["id"])
-            if not extra or not _same_author(extra[1], child):
-                note = "More replies may be available on Threads."
-                break
-            middle = _between(extra[0], doc["status"], anchor, child, seen)
-            if middle is None:
+            try:
+                extra, focal = self._fetch(row["id"])
+                if not _same_author(focal, child):
+                    raise ReadFailure("wrong_post")
+                middle = _between(extra, doc["status"], anchor, child, seen)
+                if middle is None:
+                    raise ReadFailure("unlinked")
+            except ReadFailure as exc:
+                issue = exc.reason
                 note = "More replies may be available on Threads."
                 break
             posts[-1:-1] = middle
             seen.update(post.url for post in middle)
-            doc, _ = extra
+            doc = extra
         if not active():
             return None
-        result = Conversation(tuple(posts), index, earlier, note)
+        result = Conversation(tuple(posts), index, earlier, note, issue)
         with self.lock:
             if len(self.cache) >= CACHE_SIZE:
                 del self.cache[next(iter(self.cache))]
