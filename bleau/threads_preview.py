@@ -14,6 +14,7 @@ from .threads_media import media_url
 HEADERS = {"User-Agent": "Slaccbot-Bleau/1.0", "Accept": "text/html"}
 MAX_HTML = 256 * 1024
 HANDLE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.]{0,63}")
+QUOTE_CLASSES = {"quotedpost", "quotedpostcontainer", "quotepost", "quotecontainer"}
 VOID = {
     "area",
     "base",
@@ -47,6 +48,8 @@ class Embed:
     author_id: str | None = None
     name: str | None = None
     created_timestamp: int | None = None
+    quote: "Embed | None" = None
+    quote_unavailable: bool = False
 
     @property
     def permalink(self):
@@ -54,10 +57,14 @@ class Embed:
 
 
 class PostText(HTMLParser):
-    """Read the first post only, excluding quoted posts, stats and page chrome."""
+    """Keep the first post and one explicitly marked quote in separate parsers."""
 
-    def __init__(self):
+    def __init__(self, *, quoted=False):
         super().__init__()
+        self.quoted = quoted
+        self.quote = None
+        self.quote_depth = 0
+        self.quote_url = None
         self.author = ""
         self.body = ""
         self.avatar = None
@@ -122,9 +129,28 @@ class PostText(HTMLParser):
     def _start(self, tag, attrs, self_closing=False):
         if self.stopped:
             return
+        if self.quote_depth:
+            if not self_closing and tag not in VOID:
+                self.quote_depth += 1
+            self.quote._start(tag, attrs, self_closing)
+            return
         attributes = dict(attrs)
         classes = (attributes.get("class") or "").split()
+        if self.quoted and not self.field and not self.seen_body:
+            self._post_link(attributes)
         if any("quot" in token.lower() for token in classes):
+            if (
+                not self.quoted
+                and self.quote is None
+                and self.field is None
+                and not self_closing
+                and tag not in VOID
+                and any(c.lower() in QUOTE_CLASSES for c in classes)
+            ):
+                self.quote = PostText(quoted=True)
+                self.quote._post_link(attributes)
+                self.quote_depth = 1
+                return
             self.stopped = True
             return
         if not self.seen_author and not self.seen_body and not self.media_depth:
@@ -199,6 +225,17 @@ class PostText(HTMLParser):
             return
         self.stack.append((tag, media_started, video_started))
 
+    def _post_link(self, attributes):
+        href = attributes.get("href")
+        if not href or self.quote_url:
+            return
+        try:
+            url = parse(urljoin(f"https://{HOST}/", href))
+            if url and url.scheme == "https":
+                self.quote_url = embed(url)
+        except ValueError:
+            pass
+
     def handle_starttag(self, tag, attrs):
         self._start(tag, attrs)
 
@@ -207,6 +244,12 @@ class PostText(HTMLParser):
 
     def handle_endtag(self, tag):
         if self.stopped:
+            return
+        if self.quote_depth:
+            if tag not in VOID:
+                self.quote_depth -= 1
+                if self.quote_depth:
+                    self.quote.handle_endtag(tag)
             return
         while self.stack:
             name, media_started, video_started = self.stack.pop()
@@ -222,6 +265,9 @@ class PostText(HTMLParser):
             self._finish_field()
 
     def handle_data(self, data):
+        if self.quote_depth:
+            self.quote.handle_data(data)
+            return
         if self.stopped or self.field is None:
             return
         if self.field == "author":
@@ -241,6 +287,11 @@ class PostText(HTMLParser):
         handle = self.author.strip().removeprefix("@")
         if not HANDLE.fullmatch(handle):
             handle = None
+        quote = None
+        if self.quote and not self.quote_depth and self.quote.quote_url != url:
+            child = self.quote.result(self.quote.quote_url or "")
+            if child.text or child.images or child.videos:
+                quote = child
         return Embed(
             url=url,
             text=self.preview(),
@@ -252,6 +303,8 @@ class PostText(HTMLParser):
             date_label=" ".join(self.date_label.split())[:100],
             created=self.created,
             alt=tuple(self.images.values()),
+            quote=quote,
+            quote_unavailable=bool(self.quote and not quote),
         )
 
 

@@ -24,8 +24,20 @@ def _valid(post):
         and isinstance(author.get("screen_name"), str)
         and HANDLE.fullmatch(author["screen_name"])
         and not author.get("protected")
+        and not author.get("is_private")
         and isinstance(post.get("text"), str)
     )
+
+
+def quoted_post(post):
+    """Only the embedded public status, never another thread lookup."""
+    quote = post.get("quote")
+    if (
+        _valid(quote)
+        and quote.get("provider", "twitter") == "twitter"
+        and quote["id"] != post["id"]
+    ):
+        return quote
 
 
 def _page(post_id, requests):

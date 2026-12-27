@@ -345,6 +345,97 @@ class TwitterThreadTest(BotFixture):
         ]
         self.assertEqual([post["id"] for post in fxtwitter.read("102")], ["99", "102"])
 
+    def test_quote_stays_with_parent_and_does_not_expand_the_quoted_thread(self):
+        parent = tweet(101)
+        quote = tweet(91, 90, "Rare <!channel> <@U123> & *stars*", author="17")
+        quote["author"].update(
+            name="Sky Watcher",
+            avatar_url="https://pbs.twimg.com/profile_images/17/sky.jpg",
+        )
+        quote.update(
+            created_timestamp=1798235976,
+            media={"photos": [{"url": PHOTO, "altText": "Night sky"}]},
+            quote=tweet(80, text="Nested quote"),
+        )
+        parent["quote"] = quote
+        self.http.getresponse.return_value = response(
+            tweet(102, 101), [parent, tweet(92, 91, author="17")]
+        )
+        self.send(LINK)
+        self.http.request.assert_called_once()
+        msg = self.client.chat_update.call_args.kwargs
+        self.assertIn("2 posts", msg["text"])
+        blocks = msg["blocks"]
+        self.assertEqual(sum(b["type"] == "divider" for b in blocks), 1)
+        byline = next(b for b in blocks if "Quoted post" in str(b))
+        for value in (
+            "Sky Watcher",
+            "sky.jpg",
+            "https://x.com/user17/status/91|@user17",
+            "<!date^1798235976^",
+        ):
+            self.assertIn(value, str(byline))
+        body = next(b for b in blocks if b["type"] == "rich_text")
+        self.assertEqual(
+            body["elements"],
+            [
+                {
+                    "type": "rich_text_quote",
+                    "elements": [{"type": "text", "text": quote["text"]}],
+                }
+            ],
+        )
+        self.assertLess(
+            blocks.index(body),
+            next(i for i, b in enumerate(blocks) if b["type"] == "divider"),
+        )
+        self.assertIn("Night sky", str(blocks))
+        for value in ("Nested quote", "Body 92", "status/90"):
+            self.assertNotIn(value, str(blocks))
+        for block in Block.parse_all(blocks):
+            block.to_dict()
+
+    def test_hidden_or_invalid_quote_cannot_supply_content_or_media(self):
+        quote = tweet(91, text="Hidden text", author="13")
+        quote["media"] = {"videos": [{"url": "https://video.twimg.com/private.mp4"}]}
+        for invalid in (
+            quote | {"type": "tombstone"},
+            quote | {"author": quote["author"] | {"protected": True}},
+            quote | {"author": quote["author"] | {"screen_name": "bad|<!here>"}},
+            quote | {"id": "102"},
+            quote | {"provider": "threads"},
+        ):
+            (page,) = twitter_messages.messages(
+                [tweet(102) | {"quote": invalid}], "102"
+            )
+            self.assertIn("Body 102", str(page.blocks))
+            self.assertIn("Quoted post unavailable", str(page.blocks))
+            self.assertNotIn("Hidden text", str(page))
+            self.assertFalse(page.clips)
+
+    def test_quote_counts_toward_slack_limits_and_owns_its_video(self):
+        quote = tweet(91, text="x" * 13000)
+        quote["media"] = {"videos": [{"url": "https://video.twimg.com/clip.mp4"}]}
+        outer = tweet(102, text="y" * 11000) | {"quote": quote}
+        pages = list(twitter_messages.messages([outer], "102"))
+        self.assertEqual(len(pages), 3)
+        self.assertFalse(pages[0].clips)
+        self.assertEqual(sum(len(page.clips) for page in pages), 1)
+        for page in pages[1:]:
+            self.assertIn("Quoted post", str(page.blocks))
+            self.assertLessEqual(len(page.blocks), 50)
+            for block in Block.parse_all(page.blocks):
+                block.to_dict()
+
+    def test_split_quote_is_kept_in_the_window_with_the_shared_post(self):
+        posts = [tweet(i, i - 1, text="a" * 10500) for i in range(101, 107)]
+        posts[-1]["quote"] = tweet(70, text="b" * 3000, author="13")
+        pages = list(twitter_messages.messages(posts, "106"))
+        self.assertEqual(len(pages), twitter_messages.MAX_MESSAGES)
+        self.assertIn("Shared post", str(pages[-2].blocks))
+        self.assertIn("Quoted post", str(pages[-1].blocks))
+        self.assertIn("too long", pages[-1].text)
+
     def test_missing_or_protected_parent_preserves_shared_post(self):
         private = tweet(101, author="7")
         private["author"]["protected"] = True

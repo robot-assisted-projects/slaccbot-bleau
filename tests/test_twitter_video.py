@@ -196,6 +196,37 @@ class TwitterVideoTest(BotFixture):
             "root",
         )
 
+    def test_quote_video_retry_uses_the_quote_source_and_skips_duplicates(self):
+        anchor = tweet(102, [VIDEO1])
+        quote = tweet(91, [VIDEO1, VIDEO2])
+        quote["author"] = {"id": "17", "screen_name": "sky"}
+        anchor["quote"] = quote
+        self.http.getresponse.side_effect = [response(anchor), response(anchor)]
+        self.client.chat_postMessage.side_effect = [{"ts": "reply"}, {"ts": "notice"}]
+        self.upload_ids("F1", "F2")
+        with patch(
+            "bleau.replies.fetch_video",
+            side_effect=[
+                video_stream(b"first"),
+                MediaFailure("timeout"),
+                video_stream(b"second"),
+            ],
+        ) as fetch:
+            self.send(LINK, thread_ts="root")
+            self.assertEqual(self.http.request.call_count, 1)
+            self.click("twitter_retry_video", ts="notice")
+        self.assertEqual(
+            fetch.call_args_list, [call(VIDEO1), call(VIDEO2), call(VIDEO2)]
+        )
+        first, second = self.client.files_completeUploadExternal.call_args_list
+        self.assertIn("Post 1 by @example", first.kwargs["initial_comment"])
+        self.assertEqual(second.kwargs["thread_ts"], "root")
+        self.assertIn(
+            "https://x.com/sky/status/91|Quoted post by @sky",
+            second.kwargs["initial_comment"],
+        )
+        self.assertNotIn(VIDEO2, " ".join(self.state.db.iterdump()))
+
     def test_delete_during_update_does_not_restore_reply_or_upload_videos(self):
         self.http.getresponse.return_value = response(tweet(102, [VIDEO1]))
         self.bot.media = Mock()

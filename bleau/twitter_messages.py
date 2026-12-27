@@ -3,7 +3,7 @@
 import re
 
 from . import twitter_videos
-from .fxtwitter import HANDLE, parent_id
+from .fxtwitter import HANDLE, parent_id, quoted_post
 from .preview_errors import twitter_context
 from .thread_blocks import MAX_MESSAGES as MAX_MESSAGES
 from .thread_blocks import (
@@ -53,7 +53,7 @@ def notice(message, *, post_path=None, retry=None):
     ]
 
 
-def _byline(post, number, count, shared, positions):
+def _byline(post, number, count, shared, positions, *, quoted):
     author = post["author"]
     handle = author["screen_name"]
     url = f"https://x.com/{handle}/status/{post['id']}"
@@ -67,7 +67,10 @@ def _byline(post, number, count, shared, positions):
         number=number,
         count=count,
         shared=shared,
+        quoted=quoted,
     )
+    if quoted:
+        return
     parent = parent_id(post)
     if not parent:
         return
@@ -104,9 +107,45 @@ def _media(post, number, clips):
     yield from images
     if clips:
         yield context(text("🎬 Video uploads separately in this Slack thread."))
-    elif media.get("videos") or (not images and not post["text"].strip()):
+    elif media.get("videos") or (
+        not images and not post["text"].strip() and not post.get("quote")
+    ):
         label = "View video on X" if media.get("videos") else "View post on X"
         yield section(f"<https://x.com/i/status/{post['id']}|{label}>", "mrkdwn")
+
+
+def _entry(post, number, positions, shared, upload_videos, *, quoted=False):
+    clips = twitter_videos.labeled(post, number, quoted=quoted) if upload_videos else {}
+    media = list(_media(post, number, clips))
+    raw = post.get("media")
+    missing = 0
+    if isinstance(raw, dict):
+        photos = raw.get("photos")
+        if isinstance(photos, list):
+            missing += len(photos) - sum(block["type"] == "image" for block in media)
+        videos = raw.get("videos")
+        if upload_videos and isinstance(videos, list):
+            missing += sum(
+                not twitter_videos.video_url(
+                    item.get("url") if isinstance(item, dict) else item
+                )
+                for item in videos
+            )
+    quote = None
+    if not quoted and post.get("quote"):
+        if source := quoted_post(post):
+            quote = _entry(source, number, positions, False, upload_videos, quoted=True)
+        else:
+            media.append(context(text("↳ Quoted post unavailable.")))
+    return Entry(
+        list(_byline(post, number, len(positions), shared, positions, quoted=quoted)),
+        post["text"],
+        media,
+        clips,
+        shared,
+        missing,
+        quote,
+    )
 
 
 def messages(posts, post_id, *, upload_videos=True, issues=()):
@@ -122,37 +161,10 @@ def messages(posts, post_id, *, upload_videos=True, issues=()):
     if participants > 1:
         title = f"🧵 Twitter conversation · {count} posts · {participants} participants"
 
-    entries = []
-    for number, post in enumerate(posts, 1):
-        shared = post["id"] == post_id
-        clips = twitter_videos.labeled(post, number) if upload_videos else {}
-        media = list(_media(post, number, clips))
-        raw = post.get("media")
-        missing = 0
-        if isinstance(raw, dict):
-            photos = raw.get("photos")
-            if isinstance(photos, list):
-                missing += len(photos) - sum(
-                    block["type"] == "image" for block in media
-                )
-            videos = raw.get("videos")
-            if upload_videos and isinstance(videos, list):
-                missing += sum(
-                    not twitter_videos.video_url(
-                        item.get("url") if isinstance(item, dict) else item
-                    )
-                    for item in videos
-                )
-        entries.append(
-            Entry(
-                list(_byline(post, number, count, shared, positions)),
-                post["text"],
-                media,
-                clips,
-                shared,
-                missing,
-            )
-        )
+    entries = (
+        _entry(post, number, positions, post["id"] == post_id, upload_videos)
+        for number, post in enumerate(posts, 1)
+    )
     source = f"@{handle} · <https://x.com{post_path}|View on X>"
     yield from pages(
         entries,

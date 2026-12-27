@@ -503,7 +503,7 @@ class Bot:
         except ReadFailure:
             trace.step("link_only")
             raise
-        if embed.text:
+        if embed.text or embed.quote:
             trace.step("preview_ready")
         elif embed.images or embed.videos:
             trace.step("media_only")

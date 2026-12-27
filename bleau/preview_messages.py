@@ -7,6 +7,7 @@ from .thread_blocks import (
     byline,
     context,
     pages,
+    quote_label,
     reply_to,
     section,
     text,
@@ -37,6 +38,58 @@ def notice(message, hint, retry=None):
     ]
 
 
+def _bluesky_entry(post, number, positions, shared=False, *, quoted=False):
+    count = len(positions)
+    author = [
+        byline(
+            post.url,
+            post.handle,
+            avatar=post.avatar,
+            name=post.name,
+            ts=timestamp(post.created),
+            number=number,
+            count=count,
+            shared=shared,
+            quoted=quoted,
+        )
+    ]
+    if not quoted and post.parent in positions:
+        position, parent = positions[post.parent]
+        if position < number:
+            author.append(reply_to(parent.url, parent.handle, position, number))
+    media = [
+        {
+            "type": "image",
+            "image_url": url,
+            "alt_text": alt or f"Photo from Bluesky post {number}",
+        }
+        for url, alt in post.images
+    ]
+    clips = {}
+    if post.video:
+        label = (
+            quote_label(post.handle, number)
+            if quoted
+            else f"Post {number}/{count} by @{post.handle}"
+        )
+        caption = f"Bluesky video · <{post.url}|{label}>"
+        clips[post.video] = post.url, caption
+        media.append(context(text("🎬 Video uploads separately in this Slack thread.")))
+    elif (
+        not (post.text or media or post.quote or post.quote_unavailable)
+        or post.unavailable
+    ):
+        media.append(section(f"<{post.url}|View post on Bluesky>", "mrkdwn"))
+    quote = None
+    if not quoted and post.quote:
+        quote = _bluesky_entry(post.quote, number, positions, quoted=True)
+    if post.quote_unavailable:
+        media.append(context(text("↳ Quoted post unavailable.")))
+    return Entry(
+        author, post.text[:3000], media, clips, shared, post.unavailable, quote
+    )
+
+
 def bluesky(thread, hint):
     posts = thread.posts
     count = len(posts)
@@ -47,48 +100,10 @@ def bluesky(thread, hint):
     if participants > 1:
         title = f"🧵 Bluesky conversation · {count} posts · {participants} participants"
 
-    entries = []
-    for number, post in enumerate(posts, 1):
-        shared = number == thread.anchor + 1
-        author = [
-            byline(
-                post.url,
-                post.handle,
-                avatar=post.avatar,
-                name=post.name,
-                ts=timestamp(post.created),
-                number=number,
-                count=count,
-                shared=shared,
-            )
-        ]
-        if post.parent in positions:
-            position, parent = positions[post.parent]
-            if position < number:
-                author.append(reply_to(parent.url, parent.handle, position, number))
-        media = [
-            {
-                "type": "image",
-                "image_url": url,
-                "alt_text": alt or f"Photo from Bluesky post {number}",
-            }
-            for url, alt in post.images
-        ]
-        clips = {}
-        if post.video:
-            caption = (
-                f"Bluesky video · <{post.url}|Post {number}/{count} by @{post.handle}>"
-            )
-            clips[post.video] = post.url, caption
-            media.append(
-                context(text("🎬 Video uploads separately in this Slack thread."))
-            )
-        elif not (post.text or media) or post.unavailable:
-            media.append(section(f"<{post.url}|View post on Bluesky>", "mrkdwn"))
-        entries.append(
-            Entry(author, post.text[:3000], media, clips, shared, post.unavailable)
-        )
-
+    entries = (
+        _bluesky_entry(post, number, positions, number == thread.anchor + 1)
+        for number, post in enumerate(posts, 1)
+    )
     notes = []
     if thread.branched:
         notes.append(
@@ -110,12 +125,13 @@ def bluesky(thread, hint):
     )
 
 
-def _threads_entry(thread, number):
+def _threads_entry(thread, number, *, quoted=False):
     count = len(thread.posts)
-    embed = thread.posts[number - 1]
-    shared = number == thread.anchor + 1
+    outer = thread.posts[number - 1]
+    embed = outer.quote if quoted else outer
+    shared = not quoted and number == thread.anchor + 1
     author = []
-    if embed.handle:
+    if embed.handle or quoted:
         author.append(
             byline(
                 embed.permalink,
@@ -127,23 +143,29 @@ def _threads_entry(thread, number):
                 number=number,
                 count=count,
                 shared=shared,
+                quoted=quoted,
             )
         )
     else:
         author.append(context(text(f"<{embed.permalink}|View on Threads>", "mrkdwn")))
-    if number > 1:
+    if not quoted and number > 1:
         parent = thread.posts[number - 2]
         author.append(reply_to(parent.permalink, parent.handle, number - 1, number))
     media = []
     clips = {}
     label = f"Post by @{embed.handle}" if embed.handle else "View post on Threads"
-    if count > 1:
+    if quoted:
+        label = quote_label(embed.handle, number)
+    elif count > 1:
         label = f"Post {number}/{count} by @{embed.handle}"
     for index, url in enumerate(embed.videos, 1):
         suffix = f" {index}/{len(embed.videos)}" if len(embed.videos) > 1 else ""
         clips.setdefault(
             url.partition("?")[0] if embed.author_id else url,
-            (url, f"Threads video{suffix} · <{embed.permalink}|{label}>"),
+            (
+                url,
+                f"Threads video{suffix} · <{embed.permalink or outer.permalink}|{label}>",
+            ),
         )
     if clips:
         note = "Video uploads" if len(clips) == 1 else f"{len(clips)} videos upload"
@@ -157,7 +179,16 @@ def _threads_entry(thread, number):
                 "alt_text": alt or f"Threads photo {i + 1}",
             }
         )
-    return Entry(author, embed.text or "", media, clips, shared, embed.unavailable)
+    quote = (
+        _threads_entry(thread, number, quoted=True)
+        if not quoted and embed.quote
+        else None
+    )
+    if embed.quote_unavailable:
+        media.append(context(text("↳ Quoted post unavailable.")))
+    return Entry(
+        author, embed.text or "", media, clips, shared, embed.unavailable, quote
+    )
 
 
 def threads(thread, hint):

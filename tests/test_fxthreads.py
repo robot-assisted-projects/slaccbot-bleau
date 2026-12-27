@@ -115,6 +115,8 @@ class FxThreadsTest(BotFixture):
         self.assertIn(EMBED, result["text"])
         self.assertEqual(bodies(result), ["Body earlier", focal["text"], "Body last"])
         blocks = result["blocks"]
+        self.assertIn("Body quote", str(blocks))
+        self.assertIn("https://www.threads.com/t/quote|@writer23", str(blocks))
         self.assertEqual(sum(b["type"] == "divider" for b in blocks), 2)
         self.assertIn("2/3  ·  📌 Shared post", str(blocks))
         self.assertIn(
@@ -149,11 +151,65 @@ class FxThreadsTest(BotFixture):
         ):
             self.assertNotIn(value, dump)
 
+    def test_quote_only_status_includes_photo_and_distinct_quoted_video(self):
+        quoted = status(
+            "source",
+            "31",
+            quote=status("nested"),
+            media={
+                "photos": [{"url": PHOTO, "altText": "Seashore"}],
+                "videos": [{"url": VIDEO}],
+            },
+        )
+        self.http.getresponse.return_value = page(status(text="", quote=quoted))
+        with patch(
+            "bleau.replies.fetch_video", return_value=video_stream(b"clip")
+        ) as fetch:
+            self.send(POST, thread_ts="root")
+        self.http.request.assert_called_once()
+        self.meta.request.assert_not_called()
+        fetch.assert_called_once_with(VIDEO, threads=True)
+        result = self.client.chat_update.call_args.kwargs
+        blocks = result["blocks"]
+        self.assertIn("Post on Threads", result["text"])
+        self.assertIn("↳ Quoted post", str(blocks))
+        self.assertIn("https://www.threads.com/t/source|@writer31", str(blocks))
+        self.assertIn("Seashore", str(blocks))
+        self.assertIn("rich_text_quote", str(blocks))
+        self.assertNotIn("nested", str(blocks))
+        self.assertNotIn("divider", str(blocks))
+        upload = self.client.files_completeUploadExternal.call_args.kwargs
+        self.assertIn(
+            "https://www.threads.com/t/source|Quoted post by @writer31",
+            upload["initial_comment"],
+        )
+        self.assertEqual(upload["thread_ts"], "root")
+        self.assertNotIn("secret", " ".join(self.state.db.iterdump()))
+
+    def test_private_or_wrong_provider_quotes_do_not_supply_media(self):
+        quote = status("hidden", "30", media={"videos": [{"url": VIDEO}]})
+        for i, change in enumerate(
+            (
+                {"provider": "twitter"},
+                {"type": "tombstone"},
+                {"author": quote["author"] | {"is_private": True}},
+                {"author": quote["author"] | {"protected": True}},
+            )
+        ):
+            self.bot.fxthreads.cache.clear()
+            self.http.getresponse.return_value = page(status(quote=quote | change))
+            self.send(POST, str(i))
+            blocks = self.client.chat_update.call_args.kwargs["blocks"]
+            self.assertIn("Quoted post unavailable", str(blocks))
+            self.assertNotIn("writer30", str(blocks))
+            self.assertNotIn("hidden", str(blocks))
+        self.client.files_getUploadURLExternal.assert_not_called()
+
     def test_at_most_two_requests_even_with_more_self_replies(self):
         self.http.getresponse.side_effect = [
             page(replies=[child("next", replies=2)]),
             page(
-                status("next"),
+                status("next", quote=status("expanded", "31")),
                 [status()],
                 [child("last", "next", replies=5), child("cycle", "wrong")],
             ),
@@ -169,6 +225,7 @@ class FxThreadsTest(BotFixture):
         self.meta.request.assert_not_called()
         result = self.client.chat_update.call_args.kwargs
         self.assertEqual(bodies(result), [f"Body {CODE}", "Body next", "Body last"])
+        self.assertIn("Body expanded", str(result["blocks"]))
         self.assertIn("More replies", result["text"])
 
     def test_second_lookup_fills_in_only_connected_self_replies(self):

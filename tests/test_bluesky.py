@@ -31,6 +31,27 @@ def uri(key, did=DID):
     return f"at://{did}/app.bsky.feed.post/{key}"
 
 
+def quote_view(*embeds):
+    return {
+        "$type": "app.bsky.embed.record#view",
+        "record": {
+            "$type": "app.bsky.embed.record#viewRecord",
+            "uri": uri("source", OTHER),
+            "author": {
+                "did": OTHER,
+                "handle": "speaker.test",
+                "displayName": "A speaker",
+            },
+            "value": {
+                "$type": "app.bsky.feed.post",
+                "text": "Quoted words <!channel>",
+                "createdAt": "2024-03-10T15:30:00Z",
+            },
+            "embeds": list(embeds),
+        },
+    }
+
+
 def node(
     key, parent=None, *, did=DID, parent_did=DID, text=None, embed=None, replies=None
 ):
@@ -63,7 +84,7 @@ class BlueskyTest(BotFixture):
         self.response.read.return_value = json.dumps({"thread": thread}).encode()
 
     def test_shared_middle_post_in_original_thread_with_photo_and_mp4(self):
-        # Keep the outer photo but neither the quote nor someone else's reply.
+        # A thread node in place of a hydrated record is not a valid quote.
         embed = {
             "$type": "app.bsky.embed.recordWithMedia#view",
             "media": IMAGE,
@@ -443,7 +464,82 @@ class BlueskyTest(BotFixture):
         self.assertTrue(self.state.lookup("C", "reply"))
         self.client.files_getUploadURLExternal.assert_not_called()
 
-    def test_quote_and_external_card_do_not_trigger_download(self):
+    def test_record_with_media_keeps_own_photo_and_downloads_quoted_video(self):
+        embed = {
+            "$type": "app.bsky.embed.recordWithMedia#view",
+            "media": IMAGE,
+            "record": quote_view(VIDEO | {"playlist": "https://evil.test/list"}),
+        }
+        self.serve(node("shared", embed=embed))
+        with patch(
+            "bleau.replies.fetch_video", return_value=video_stream(b"movie")
+        ) as fetch:
+            self.send(LINK + "shared", thread_ts="root")
+        self.http.request.assert_called_once()
+        quoted_url = f"https://bsky.app/profile/{OTHER}/post/source"
+        fetch.assert_called_once_with(quoted_url)
+        msg = self.client.chat_update.call_args.kwargs
+        blocks = msg["blocks"]
+        image = next(i for i, b in enumerate(blocks) if b["type"] == "image")
+        header = next(i for i, b in enumerate(blocks) if "↳ Quoted post" in str(b))
+        self.assertLess(image, header)
+        for value in ("A speaker", quoted_url, "@speaker.test", "<!date^"):
+            self.assertIn(value, str(blocks[header]))
+        self.assertIn("Quoted words <!channel>", str(blocks[header + 1]))
+        self.assertEqual(blocks[header + 1]["type"], "rich_text")
+        self.assertNotIn("evil.test", str(msg))
+        self.assertNotIn("participants", msg["text"])
+        upload = self.client.files_completeUploadExternal.call_args.kwargs
+        self.assertEqual(upload["thread_ts"], "root")
+        self.assertIn(
+            quoted_url + "|Quoted post by @speaker.test", upload["initial_comment"]
+        )
+        for block in Block.parse_all(blocks):
+            block.to_dict()
+
+    def test_quote_only_post_uses_quoted_author_for_photo_checks(self):
+        photo = PHOTO.replace(DID, OTHER)
+        embed = quote_view(
+            {
+                "$type": "app.bsky.embed.recordWithMedia#view",
+                "media": IMAGE | {"images": [{"fullsize": photo}, {"fullsize": PHOTO}]},
+                "record": quote_view(VIDEO),
+            }
+        )
+        self.serve(node("one", text="", embed=embed))
+        self.send(LINK + "one")
+        blocks = self.client.chat_update.call_args.kwargs["blocks"]
+        self.assertEqual(str(blocks).count("↳ Quoted post"), 1)
+        self.assertIn(photo + "@jpeg", str(blocks))
+        self.assertNotIn(PHOTO, str(blocks))
+        self.client.files_getUploadURLExternal.assert_not_called()
+
+    def test_hidden_blocked_and_detached_quote_content_is_omitted(self):
+        embed = quote_view(VIDEO)
+        record = embed["record"]
+        for i, changes in enumerate(
+            (
+                {"$type": "app.bsky.embed.record#viewBlocked"},
+                {"$type": "app.bsky.embed.record#viewDetached"},
+                {"$type": "app.bsky.embed.record#viewNotFound"},
+                {"labels": [{"val": "!hide"}]},
+                {
+                    "author": record["author"]
+                    | {"labels": [{"val": "!no-unauthenticated"}]}
+                },
+                {"uri": uri("source", DID)},
+            )
+        ):
+            self.serve(node("one", embed=embed | {"record": record | changes}))
+            self.send(LINK + "one", str(i))
+            result = str(self.client.chat_update.call_args)
+            self.assertIn("Body one", result)
+            self.assertIn("Quoted post unavailable", result)
+            self.assertNotIn("Quoted words", result)
+            self.assertNotIn("speaker.test", result)
+        self.client.files_getUploadURLExternal.assert_not_called()
+
+    def test_malformed_quote_and_external_card_do_not_trigger_download(self):
         self.serve(
             node(
                 "one",

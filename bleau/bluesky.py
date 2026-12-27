@@ -35,6 +35,8 @@ class Post:
     name: str | None = None
     avatar: str | None = None
     created: str | None = None
+    quote: "Post | None" = None
+    quote_unavailable: bool = False
 
     @property
     def uri(self):
@@ -62,10 +64,13 @@ def _list(value):
 
 
 def _hidden(view):
+    labels = view.get("labels")
+    if isinstance(labels, dict):
+        labels = labels.get("values")
     return any(
         _obj(label).get("val") in ("!no-unauthenticated", "!hide", "!takedown")
         and not label.get("neg")
-        for label in _list(view.get("labels"))
+        for label in _list(labels)
     )
 
 
@@ -80,9 +85,7 @@ def _photo(image, did):
             return url if fmt in ("jpeg", "jpg", "png") else base + "@jpeg"
 
 
-def _media(view, did):
-    # A quote can carry its own attachments. Only inspect the outer post's media.
-    embed = _obj(view.get("embed"))
+def _media(embed, did):
     if embed.get("$type") == "app.bsky.embed.recordWithMedia#view":
         embed = _obj(embed.get("media"))
     images = {}
@@ -113,8 +116,39 @@ def _post(node):
     if _obj(node).get("$type") != "app.bsky.feed.defs#threadViewPost":
         return None
     view = _obj(node.get("post"))
+    return _view(view, _obj(view.get("record")), _obj(view.get("embed")))
+
+
+def _quote(embed, parent_uri):
+    """Read one embedded feed post, excluding cards, lists and hidden records."""
+    if embed.get("$type") == "app.bsky.embed.recordWithMedia#view":
+        embed = _obj(embed.get("record"))
+    elif embed.get("$type") != "app.bsky.embed.record#view":
+        return None, False
+    view = _obj(embed.get("record"))
+    kind = view.get("$type")
+    if kind != "app.bsky.embed.record#viewRecord":
+        return None, kind in (
+            "app.bsky.embed.record#viewBlocked",
+            "app.bsky.embed.record#viewNotFound",
+            "app.bsky.embed.record#viewDetached",
+        )
+    record = _obj(view.get("value"))
+    if (
+        view.get("uri") == parent_uri
+        or record.get("$type", "app.bsky.feed.post") != "app.bsky.feed.post"
+    ):
+        return None, False
+    # The public AppView supplies the quote's hydrated media in embeds, not
+    # in value.embed (which contains raw blob references).
+    embeds = _list(view.get("embeds"))
+    media = _obj(embeds[0]) if embeds else {}
+    post = _view(view, record, media, quoted=True)
+    return post, post is None
+
+
+def _view(view, record, embed, *, quoted=False):
     author = _obj(view.get("author"))
-    record = _obj(view.get("record"))
     did, handle = author.get("did"), author.get("handle")
     uri, text = view.get("uri"), record.get("text")
     if (
@@ -128,6 +162,7 @@ def _post(node):
         or not isinstance(text, str)
         or _hidden(view)
         or _hidden(author)
+        or _hidden(record)
     ):
         return None
     prefix = f"at://{did}/app.bsky.feed.post/"
@@ -142,16 +177,19 @@ def _post(node):
         and unquote(match[1]) == did
     ):
         avatar = None
+    quote, unavailable = (None, False) if quoted else _quote(embed, uri)
     return Post(
         did,
         handle,
         key,
         parent if isinstance(parent, str) else None,
         text.strip(),
-        *_media(view, did),
+        *_media(embed, did),
         author.get("displayName"),
         avatar,
         record.get("createdAt"),
+        quote,
+        unavailable,
     )
 
 

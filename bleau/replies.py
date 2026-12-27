@@ -409,6 +409,11 @@ class Replies:
                 for number, item in enumerate(posts or [], 1):
                     for key, video in twitter_videos.labeled(item, number).items():
                         clips.setdefault(key, video)
+                    if quote := fxtwitter.quoted_post(item):
+                        for key, video in twitter_videos.labeled(
+                            quote, number, quoted=True
+                        ).items():
+                            clips.setdefault(key, video)
                 if not progress and not clips:
                     detail = (
                         preview_errors.twitter_context(issues)

@@ -35,18 +35,22 @@ Bluesky bsky.app/profile/.../post/... links show the public conversation across
 authors and their connected self-replies until they branch. The bot marks the
 shared post and shows bylines, reply targets and inline photos in up to four
 Slack replies. One public lookup plus at most one extra for another author's
-continuation can miss posts. Quotes and external cards are skipped. Each
+continuation can miss posts. External cards are skipped. Each
 bluesky_video record covers a distinct native clip from a displayed post.
 Threads accepts threads.com and threads.net /@handle/post/, /t/ and /share/ links.
 fetching_conversation uses FxEmbed or a 30-second cache. conversation_ready
 means the shared post was available, possibly with earlier context and self-replies.
 Each lookup requests five replies. At most one follow-up checks a single author
-continuation. Branches, side conversations and quotes are skipped. If the first
+continuation. Branches and side conversations are skipped. If the first
 lookup fails or is rate limited, reading_embed tries the shared public post alone.
-For that fallback preview_ready means text, media_only means photos or videos
+For that fallback preview_ready means text or a quote, media_only means photos or videos
 without text, and link_only means only the embed link was available.
 For both sites the bot replaces a progress message. Delete cancels work.
 Use Retry thread for thread_unavailable or Retry preview for embed_unavailable.
+Twitter, Bluesky and Threads show one level of embedded public quotes under
+the quoting post. Photos and videos use the quoted source. Quotes do not
+add replies or trigger another conversation lookup. The Threads HTML fallback
+needs a marked quote. Hidden, deleted or omitted quotes may be missing.
 On Twitter, Bluesky and Threads, in-thread notices explain failed lookups,
 missing context, queue limits, unavailable media and failed video delivery.
 lookup_issue or lookup_issues records the public lookup failure. context_issue

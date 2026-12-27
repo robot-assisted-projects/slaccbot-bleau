@@ -5,7 +5,7 @@ from slack_sdk.models.blocks import Block
 
 from bleau.replies import HINT
 from bleau.threads_preview import HEADERS, MAX_HTML
-from tests.test_bot import BotFixture
+from tests.test_bot import BotFixture, video_stream
 
 POST = "https://www.threads.com/@example.user/post/Ab_c-42"
 EMBED = "https://www.threads.com/t/Ab_c-42/embed"
@@ -105,9 +105,49 @@ class ThreadsPreviewTest(BotFixture):
         self.assertEqual(
             next(b for b in after if b["type"] == "image")["alt_text"], "Sunset"
         )
-        self.assertNotIn("quoted", str(after).lower())
+        self.assertIn("quoted.jpg", str(after))
+        self.assertIn("↳ Quoted post", str(after))
+        self.assertIn("rich_text_quote", str(after))
+        self.assertEqual(sum(b["type"] == "section" for b in after), 1)
         self.http.request.assert_called_once()
         self.client.chat_postMessage.assert_called_once()
+
+    def test_marked_html_quote_has_its_own_author_timestamp_and_video(self):
+        html = b"""
+        <div class="AuthorIdentity">first</div>
+        <a class="QuotedPost" href="/@second/post/QuoteId?tracking=secret">
+          <div class="AuthorIdentity">second</div>
+          <time datetime="2024-05-01T09:00:00Z">Yesterday</time>
+          <span class="BodyTextContainer">A &amp; B</span>
+          <div class="SoloMediaContainer">
+            <video src="https://cdninstagram.com/v/quote.mp4"></video>
+          </div>
+        </a>
+        <div class="AuthorIdentity">unrelated</div>
+        """
+        self.http.getresponse.return_value = response(data=html)
+        with patch(
+            "bleau.replies.fetch_video", return_value=video_stream(b"clip")
+        ) as fetch:
+            self.send(POST, thread_ts="root")
+        fetch.assert_called_once_with(
+            "https://cdninstagram.com/v/quote.mp4", threads=True
+        )
+        blocks = self.client.chat_update.call_args.kwargs["blocks"]
+        self.assertIn("@first", str(blocks[1]))
+        header = next(b for b in blocks if "Quoted post" in str(b))
+        self.assertIn("https://www.threads.com/t/QuoteId|@second", str(header))
+        self.assertIn("<!date^", str(header))
+        self.assertIn("A & B", str(blocks))
+        self.assertNotIn("unrelated", str(blocks))
+        self.assertNotIn("tracking", str(blocks))
+        self.http.request.assert_called_once()
+        self.assertIn(
+            "Quoted post by @second",
+            self.client.files_completeUploadExternal.call_args.kwargs[
+                "initial_comment"
+            ],
+        )
 
     def test_invalid_identity_is_not_used_for_links_or_captions(self):
         self.http.getresponse.return_value = response(

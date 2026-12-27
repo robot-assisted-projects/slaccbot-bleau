@@ -3,6 +3,7 @@
 import hashlib
 
 from .links import parse
+from .thread_blocks import quote_label
 
 HOST = "video.twimg.com"
 MAX_URL = 2048
@@ -49,9 +50,10 @@ def clips(posts):
     return result
 
 
-def labeled(post, number):
+def labeled(post, number, *, quoted=False):
     """Keep the caption with the validated source. Neither is persisted."""
     handle = post["author"]["screen_name"]
     source = f"https://x.com/{handle}/status/{post['id']}"
-    caption = f"Twitter video · <{source}|Post {number} by @{handle}>"
+    label = quote_label(handle, number) if quoted else f"Post {number} by @{handle}"
+    caption = f"Twitter video · <{source}|{label}>"
     return {key: (url, caption) for key, url in clips([post]).items()}

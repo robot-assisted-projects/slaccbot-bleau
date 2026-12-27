@@ -2,7 +2,7 @@
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.client import HTTPSConnection
 from itertools import pairwise
 from threading import Lock
@@ -37,7 +37,7 @@ def _items(value):
     return value if isinstance(value, list) else []
 
 
-def _post(row, kind="status"):
+def _post(row, kind="status", *, quoted=False):
     if (
         not isinstance(row, dict)
         or row.get("type") != kind
@@ -75,7 +75,11 @@ def _post(row, kind="status"):
                 continue
             alt = item.get("altText") or item.get("alt_text")
             dest.setdefault(url, alt.strip()[:1000] if isinstance(alt, str) else "")
-    if not (body.strip() or images or videos):
+    source = row.get("quote") if not quoted else None
+    quote = None
+    if isinstance(source, dict) and source.get("id") != code:
+        quote = _post(source, quoted=True)
+    if not (body.strip() or images or videos or quote):
         return None
     name = author.get("name")
     timestamp = row.get("created_timestamp")
@@ -91,6 +95,8 @@ def _post(row, kind="status"):
         author_id=uid,
         name=name[:100] if isinstance(name, str) and name != handle else None,
         created_timestamp=timestamp if type(timestamp) is int else None,
+        quote=quote,
+        quote_unavailable=bool(source and not quote),
     )
 
 
@@ -257,6 +263,9 @@ class Reader:
                 issue = exc.reason
                 note = "More replies may be available on Threads."
                 break
+            if focal.quote and not child.quote:
+                # A compact reply can omit a quote supplied by the full status.
+                posts[-1] = replace(child, quote=focal.quote, quote_unavailable=False)
             posts[-1:-1] = middle
             seen.update(post.url for post in middle)
             doc = extra
