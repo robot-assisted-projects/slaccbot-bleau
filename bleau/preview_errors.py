@@ -51,6 +51,8 @@ LOOKUPS = {
 
 
 def lookup(source, reason):
+    if reason == "lookup_limit":
+        return f"I reached the four-request limit for {source}. Open the original for the rest. Retrying won’t extend the limit."
     cause, advice = LOOKUPS.get(reason, LOOKUPS["unavailable"])
     return f"{source} {cause}. {advice}"
 

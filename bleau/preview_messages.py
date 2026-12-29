@@ -148,7 +148,9 @@ def _threads_entry(thread, number, *, quoted=False):
         )
     else:
         author.append(context(text(f"<{embed.permalink}|View on Threads>", "mrkdwn")))
-    if not quoted and number > 1:
+    if not quoted and thread.gap == number - 1:
+        author.append(context(text("Some posts may be missing here.")))
+    elif not quoted and number > 1:
         parent = thread.posts[number - 2]
         author.append(reply_to(parent.permalink, parent.handle, number - 1, number))
     media = []
@@ -209,7 +211,7 @@ def threads(thread, hint):
         actions(embed=anchor.url),
         hint,
         earlier=thread.earlier,
-        final_note=f"{thread.note} {lookup('FxEmbed', thread.issue)}"
+        final_note=f"{thread.note} {lookup('FxEmbed', thread.issue)}".strip()
         if thread.issue
         else thread.note,
     )

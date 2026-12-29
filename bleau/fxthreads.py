@@ -8,7 +8,7 @@ from itertools import pairwise
 from threading import Lock
 
 from .listeners.threads import HOST
-from .preview_http import PublicReads, ReadFailure, check_status
+from .preview_http import PublicReads, RateLimited, ReadFailure, check_status
 from .threads_media import media_url
 from .threads_preview import HANDLE, Embed
 
@@ -18,6 +18,8 @@ HEADERS = {
 }
 MAX_BYTES = 1024 * 1024
 REPLY_COUNT = 5
+CONTEXT_COUNT = 10
+MAX_LOOKUPS = 4
 CACHE_SECONDS = 30
 CACHE_SIZE = 16
 CODE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
@@ -31,6 +33,7 @@ class Conversation:
     earlier: bool = False
     note: str = ""
     issue: str = ""
+    gap: int | None = None  # Index of the first post after an unverified gap.
 
 
 def _items(value):
@@ -133,43 +136,95 @@ def _ancestors(doc, seen):
             continue
         post = _post(row)
         if not post or post.url in seen or not _linked(child, row):
-            return parents[::-1], True
+            return parents[::-1], None
         parents.append(post)
         seen.add(post.url)
         child = row
-    return parents[::-1], bool(child.get("replying_to") or len(rows) > 50)
+    return parents[::-1], child if len(rows) <= 50 else None
 
 
 def _same_author(left, right):
     return left.author_id == right.author_id and left.handle == right.handle
 
 
-def _between(doc, original, anchor, child, seen):
-    # A reply can represent the last post in a row of self-replies.
-    parents, _ = _ancestors(doc, {child.url})
-    rows = _items(doc.get("thread"))
-    for i, post in enumerate(parents):
-        if post.url == anchor.url and _same_author(post, anchor):
-            parents = parents[i + 1 :]
-            break
-    else:
-        # FxEmbed sometimes returns just the reply row, without repeating
-        # the original. Require an intact chain strictly between both posts.
-        if not rows or rows == [doc["status"]]:
-            return [] if _linked(doc["status"], original) else None
-        if len(rows) != len(parents) or not _linked(rows[0], original):
-            return None
-        times = [p.created_timestamp for p in (anchor, *parents, child)]
-        if not all(times) or any(a >= b for a, b in pairwise(times)):
-            return None
-    if all(_same_author(p, anchor) and p.url not in seen for p in parents):
-        return parents
+def _direct(row, original):
+    """An author ID alone cannot prove which post was the parent."""
+    target = row.get("replying_to")
+    if target is not None and (
+        not isinstance(target, dict)
+        or target.get("screen_name")
+        not in (None, "", original["author"]["screen_name"])
+    ):
+        raise ReadFailure("unlinked")
+    if not _linked(row, original):
+        return False
+    status = (target or {}).get("status")
+    return row.get("parent_id") == original["id"] or (
+        bool(status)
+        and status != original["author"]["id"]
+        and status in (original["id"], original.get("media_pk"))
+    )
+
+
+def _fill_gap(original, doc, posts, seen, follow):
+    """A compact reply may jump straight to the last post of a long sequence.
+
+    Work back through the focal post's ancestors. Each window is inserted
+    before the last, so a failed lookup preserves the public suffix we found.
+    """
+    start, end = posts[-2:]
+    insert = len(posts) - 1
+    while True:
+        parents, first = _ancestors(doc, {end.url})
+        for i, post in enumerate(parents):
+            if post.url == start.url:
+                if not _same_author(post, start):
+                    raise ReadFailure("wrong_post")
+                parents = parents[i + 1 :]
+                connected = True
+                break
+        else:
+            if first is None:
+                raise ReadFailure("unlinked")
+            connected = _direct(first, original)
+            if not parents and not connected:
+                raise ReadFailure("unlinked")
+            # When the anchor is outside this window, only keep a strictly
+            # ordered run of the same author's posts between the known ends.
+            times = [p.created_timestamp for p in (start, *parents, end)]
+            if parents and (not all(times) or any(a >= b for a, b in pairwise(times))):
+                raise ReadFailure("unlinked")
+        if any(not _same_author(p, start) or p.url in seen for p in parents):
+            raise ReadFailure("unlinked")
+        posts[insert:insert] = parents
+        seen.update(p.url for p in parents)
+        if connected:
+            return
+        end = parents[0]
+        doc, _ = follow(first["id"], end)
+
+
+def _prefix(doc, anchor, seen, follow):
+    """A link to the middle or end can itself have a truncated parent window."""
+    parents, first = _ancestors(doc, seen)
+    while first and (first.get("replying_to") or first.get("parent_id")):
+        if not parents or not _same_author(parents[0], anchor):
+            return parents, True, ""
+        try:
+            extra, _ = follow(first["id"], parents[0])
+        except ReadFailure as exc:
+            return parents, True, exc.reason
+        older, first = _ancestors(extra, seen)
+        if not older:
+            return parents, True, "unlinked"
+        parents[:0] = older
+    return parents, first is None, ""
 
 
 def _continuation(doc, author_post, seen):
     parent = doc["status"]
     matches = {}
-    for row in _items(doc.get("replies"))[:REPLY_COUNT]:
+    for row in _items(doc.get("replies"))[:CONTEXT_COUNT]:
         if not isinstance(row, dict) or row.get("parent_id") != parent["id"]:
             continue
         post = _post(row, "substatus")
@@ -183,6 +238,45 @@ def _continuation(doc, author_post, seen):
     return list(matches.values())
 
 
+class _Lookups:
+    """One budget for the shared post, continuations, parents and a transient retry."""
+
+    def __init__(self, reader, active):
+        self.reader = reader
+        self.active = active
+        self.requested = set()
+        self.remaining = MAX_LOOKUPS
+        self.retried = False
+
+    def __call__(self, code, expected=None):
+        if code in self.requested:
+            raise ReadFailure("unlinked")
+        self.requested.add(code)
+        count = CONTEXT_COUNT if expected else REPLY_COUNT
+        while self.remaining:
+            if not self.active():
+                raise ReadFailure("source_deleted")
+            self.remaining -= 1
+            try:
+                doc, post = self.reader._fetch(code, count=count)
+            except ReadFailure as exc:
+                if (
+                    exc.reason != "service_unavailable"
+                    or isinstance(exc, RateLimited)
+                    or self.retried
+                    or not self.remaining
+                    or not self.active()
+                ):
+                    raise
+                self.retried = True
+                time.sleep(1)
+                continue
+            if expected and not _same_author(post, expected):
+                raise ReadFailure("wrong_post")
+            return doc, post
+        raise ReadFailure("lookup_limit")
+
+
 class Reader:
     """Keep only selected posts in a small, short-lived in-memory cache."""
 
@@ -191,12 +285,12 @@ class Reader:
         self.lock = Lock()
         self.cache = {}
 
-    def _fetch(self, code):
+    def _fetch(self, code, *, count):
         doc = self.requests.json(
             HTTPSConnection,
             "api.fxembed.com",
             10,
-            f"/2/threads/conversation/{code}?count={REPLY_COUNT}",
+            f"/2/threads/conversation/{code}?count={count}",
             HEADERS,
             MAX_BYTES,
         )
@@ -226,17 +320,17 @@ class Reader:
             self.cache = {k: v for k, v in self.cache.items() if v[0] > now}
             if code in self.cache:
                 return self.cache[code][1]
-        doc, anchor = self._fetch(code)
+        follow = _Lookups(self, active)
+        doc, anchor = follow(code)
         if not active():
             return None
         seen = {anchor.url}
-        posts, earlier = _ancestors(doc, seen)
+        posts, earlier, issue = _prefix(doc, anchor, seen, follow)
         index = len(posts)
         posts.append(anchor)
-        issue = note = ""
-        # One page of direct replies per lookup. Never walk cursors, quoted
-        # posts, or other people's replies. A failed second read keeps page one.
-        for lookup in range(2):
+        note = ""
+        gap = None
+        while active():
             matches = _continuation(doc, anchor, seen)
             if len(matches) > 1:
                 note = "The author continued in multiple branches on Threads. Open the post to choose a branch. Retrying won’t select one."
@@ -246,32 +340,28 @@ class Reader:
             row, child = matches[0]
             seen.add(child.url)
             posts.append(child)
-            count = row.get("replies")
-            if type(count) is not int or count <= 0:
-                break
-            if lookup or not active():
-                note = "More replies may be available on Threads. Retrying won’t extend the two-request limit."
+            # Even a reply with no children can hide earlier self-replies.
+            boundary = len(posts) - 1
+            if issue:
+                # An earlier lookup failed. Keep the reply already in hand.
+                gap = boundary
                 break
             try:
-                extra, focal = self._fetch(row["id"])
-                if not _same_author(focal, child):
-                    raise ReadFailure("wrong_post")
-                middle = _between(extra, doc["status"], anchor, child, seen)
-                if middle is None:
-                    raise ReadFailure("unlinked")
+                extra, focal = follow(row["id"], child)
+                if focal.quote and not child.quote:
+                    posts[-1] = replace(
+                        child, quote=focal.quote, quote_unavailable=False
+                    )
+                _fill_gap(doc["status"], extra, posts, seen, follow)
             except ReadFailure as exc:
+                gap = boundary
                 issue = exc.reason
                 note = "More replies may be available on Threads."
                 break
-            if focal.quote and not child.quote:
-                # A compact reply can omit a quote supplied by the full status.
-                posts[-1] = replace(child, quote=focal.quote, quote_unavailable=False)
-            posts[-1:-1] = middle
-            seen.update(post.url for post in middle)
             doc = extra
         if not active():
             return None
-        result = Conversation(tuple(posts), index, earlier, note, issue)
+        result = Conversation(tuple(posts), index, earlier, note, issue, gap)
         with self.lock:
             if len(self.cache) >= CACHE_SIZE:
                 del self.cache[next(iter(self.cache))]

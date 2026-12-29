@@ -40,9 +40,11 @@ bluesky_video record covers a distinct native clip from a displayed post.
 Threads accepts threads.com and threads.net /@handle/post/, /t/ and /share/ links.
 fetching_conversation uses FxEmbed or a 30-second cache. conversation_ready
 means the shared post was available, possibly with earlier context and self-replies.
-Each lookup requests five replies. At most one follow-up checks a single author
-continuation. Branches and side conversations are skipped. If the first
-lookup fails or is rate limited, reading_embed tries the shared public post alone.
+The first lookup requests five replies. Follow-ups request ten to check a
+single continuation and recover earlier posts by the same author. The four
+requests per preview include up to one retry for a temporary service error.
+Slack marks unresolved gaps. Branches and side conversations are skipped.
+If FxEmbed can’t return the shared post, reading_embed tries its public embed.
 For that fallback preview_ready means text or a quote, media_only means photos or videos
 without text, and link_only means only the embed link was available.
 For both sites the bot replaces a progress message. Delete cancels work.
